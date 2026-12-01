@@ -6,7 +6,7 @@ from typing import Any, Literal
 
 from pathlib import Path
 
-from saint.backends import append_volatile, call_backend, inject_cache_control, split_volatile
+from saint.backends import append_volatile, call_backend, inject_cache_control, split_volatile, is_claude_backend
 from saint.classifier import (
     ClassifierError,
     ClassifierResult,
@@ -480,7 +480,7 @@ def _prepare_dispatch(
         out_messages = strip_signed_thinking(out_messages)
     # Bedrock Claude models support the same cache_control blocks (Probe C on the corp
     # box verifies forwarding + usage field names before this ships in anger).
-    if cfg.cache.anthropic_prompt_caching and backend.provider in ("anthropic", "bedrock"):
+    if cfg.cache.anthropic_prompt_caching and is_claude_backend(backend):   # not every Bedrock model takes cachePoint
         out_messages, out_tools = inject_cache_control(
             out_messages, tools,
             min_chars=cfg.cache.prompt_cache_min_chars,

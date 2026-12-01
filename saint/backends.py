@@ -177,6 +177,14 @@ def _resolve_model_id(b: BackendConfig) -> str:
     return b.model
 
 
+def is_claude_backend(b: BackendConfig) -> bool:
+    """A Claude model: the anthropic provider, or a Bedrock model whose id names Anthropic (`anthropic.` in an
+    inference-profile id such as global.anthropic.claude-sonnet-5). Anthropic-only request shaping keys off this,
+    not off `provider == "bedrock"`: Bedrock also serves models that reject it (2026-12-01, amazon.ergo-1.0: "This
+    model doesn't support the cachePoint field")."""
+    return b.provider == "anthropic" or (b.provider == "bedrock" and "anthropic." in (b.model or ""))
+
+
 def register_model_info(backends) -> list[str]:
     """Tell litellm what a backend's model can do when litellm's own table does not know it (`model_info` in
     config). Registered under the full key SAINT dispatches with (`bedrock/converse/<id>`) and the key without the

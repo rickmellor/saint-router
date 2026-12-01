@@ -133,3 +133,22 @@ def test_model_info_is_read_from_config_and_must_be_a_table(tmp_path):
     assert _read_model_info("x", {}) == ()
     with pytest.raises(ConfigError, match="model_info must be a table"):
         _read_model_info("x", {"model_info": "yes"})
+
+
+def test_cache_control_gate_skips_a_non_claude_bedrock_model():
+    """2026-12-01: amazon.ergo-1.0 400s on cachePoint ("This model doesn't support the cachePoint field"), so prompt
+    caching is for Claude models only — the anthropic provider or a Bedrock id naming anthropic."""
+    from saint.router import _prepare_dispatch
+    from tests.test_router import _cfg
+    cfg = _cfg()
+    big = "review this carefully " * 400
+    msgs = [{"role": "system", "content": big}, {"role": "user", "content": "go"}]
+    tools = [{"type": "function", "function": {"name": "f", "parameters": {"type": "object"}}}]
+
+    class _D:
+        stripped_last_user = "go"
+        backend = "cloud-large"
+        prev_backend = "cloud-large"
+
+    _, out, out_tools = _prepare_dispatch(cfg, _D(), msgs, tools, _bedrock(model="converse/us.amazon.ergo-1.0"))
+    assert "cache_control" not in repr(out) and "cache_control" not in repr(out_tools)
