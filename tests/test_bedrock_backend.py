@@ -96,3 +96,40 @@ def test_cache_tokens_converse_field_names():
     from saint.server import _cache_tokens
     read, write = _cache_tokens({"cacheReadInputTokens": 500, "cacheWriteInputTokens": 60})
     assert (read, write) == (500, 60)
+
+
+# ---- model_info: capabilities litellm's own table does not know (2026-12-01, amazon.ergo-1.0) -----------------------
+
+def test_model_info_registers_full_and_bare_keys_as_bedrock_converse():
+    from saint.backends import register_model_info
+    b = _bedrock(name="cloud-ergo", model="converse/us.amazon.ergo-1.0",
+                 model_info=(("max_input_tokens", 200000), ("supports_function_calling", True)))
+    plain = _bedrock(name="plain")                     # no model_info: never registered
+    with patch("saint.backends.litellm.register_model") as reg:
+        keys = register_model_info([b, plain])
+    assert keys == ["bedrock/converse/us.amazon.ergo-1.0", "converse/us.amazon.ergo-1.0"]
+    assert reg.call_count == 1
+    table = reg.call_args.args[0]
+    assert set(table) == set(keys)
+    for info in table.values():
+        assert info["litellm_provider"] == "bedrock_converse"
+        assert info["supports_function_calling"] is True and info["max_input_tokens"] == 200000
+        assert info["mode"] == "chat"
+
+
+def test_model_info_plain_bedrock_model_keeps_provider_bedrock():
+    from saint.backends import register_model_info
+    b = _bedrock(model="us.amazon.ergo-1.0", model_info=(("supports_function_calling", True),))
+    with patch("saint.backends.litellm.register_model") as reg:
+        register_model_info([b])
+    assert {i["litellm_provider"] for i in reg.call_args.args[0].values()} == {"bedrock"}
+
+
+def test_model_info_is_read_from_config_and_must_be_a_table(tmp_path):
+    import pytest
+    from saint.config import ConfigError, _read_model_info
+    assert _read_model_info("x", {"model_info": {"supports_function_calling": True, "max_input_tokens": 5}}) == \
+        (("max_input_tokens", 5), ("supports_function_calling", True))
+    assert _read_model_info("x", {}) == ()
+    with pytest.raises(ConfigError, match="model_info must be a table"):
+        _read_model_info("x", {"model_info": "yes"})

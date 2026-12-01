@@ -177,6 +177,24 @@ def _resolve_model_id(b: BackendConfig) -> str:
     return b.model
 
 
+def register_model_info(backends) -> list[str]:
+    """Tell litellm what a backend's model can do when litellm's own table does not know it (`model_info` in
+    config). Registered under the full key SAINT dispatches with (`bedrock/converse/<id>`) and the key without the
+    provider prefix, which is the one litellm's capability lookups use. A `converse/` Bedrock model is provider
+    `bedrock_converse` to litellm. Returns the keys registered (for the startup log and the tests)."""
+    keys: list[str] = []
+    for b in backends:
+        if not b.model_info:
+            continue
+        full = _resolve_model_id(b)
+        bare = full.split("/", 1)[1] if "/" in full else full
+        provider = "bedrock_converse" if b.provider == "bedrock" and bare.startswith("converse/") else b.provider
+        info = {"mode": "chat", "litellm_provider": provider, **b.model_info_map}
+        litellm.register_model({full: info, bare: info})
+        keys += [full, bare]
+    return keys
+
+
 def _provider_kwargs(backend: BackendConfig) -> dict[str, Any]:
     """Auth/endpoint kwargs per provider. Bedrock uses the AWS credential chain
     (aws_profile → credential_process/SSO via saint.bedrock_auth's patched path),

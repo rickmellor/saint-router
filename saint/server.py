@@ -436,6 +436,10 @@ def build_app(cfg: Config, *, db_path: Path) -> FastAPI:
     if cfg.has_bedrock:
         from saint.bedrock_auth import apply_bedrock_auth_patch
         apply_bedrock_auth_patch()
+    from saint.backends import register_model_info as _register_model_info
+    _mi = _register_model_info(cfg.backends.values())
+    if _mi:
+        print(f"[saint] litellm model_info registered for {', '.join(_mi)}", flush=True)
 
     # Passive tool-call audit → netwatch (saint/toolwatch.py). Off by default; when the DSN env
     # var is missing we still build the sink (rows are dropped and counted in /status) rather

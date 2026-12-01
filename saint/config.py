@@ -61,6 +61,12 @@ class BackendConfig:
     # Never sent to anthropic/bedrock. See saint/backends.py::_shape_request. (Values pass through
     # as TOML gave them; a nested table would make the instance unhashable — nothing hashes these.)
     chat_template_kwargs: tuple[tuple[str, Any], ...] = ()
+    # litellm capabilities for a model litellm's own table does not know (2026-12-01: Bedrock's amazon.ergo-1.0 —
+    # litellm refused `tools` for it, or with drop_params silently dropped them, although the model does tool use).
+    # A TOML inline table, e.g. model_info = { supports_function_calling = true, max_input_tokens = 200000 };
+    # registered with litellm.register_model at startup (saint/backends.py::register_model_info). Sorted pairs, so the
+    # frozen BackendConfig stays hashable.
+    model_info: tuple[tuple[str, Any], ...] = ()
     # --- provider = "bedrock" only (validated) ---
     aws_region: str | None = None       # REQUIRED for bedrock backends
     aws_profile: str | None = None      # AWS profile (credential_process/SSO); omit = default chain
@@ -92,6 +98,10 @@ class BackendConfig:
     @property
     def is_pool(self) -> bool:
         return bool(self.pool)
+
+    @property
+    def model_info_map(self) -> dict[str, Any]:
+        return dict(self.model_info)
 
     @property
     def chat_template_kwargs_map(self) -> dict[str, Any]:
@@ -309,6 +319,21 @@ def _read_template_kwargs(backend: str, raw: dict) -> tuple[tuple[str, Any], ...
     for k in value:
         if not isinstance(k, str):
             raise ConfigError(f"backend '{backend}' chat_template_kwargs keys must be strings")
+    return tuple(sorted((str(k), v) for k, v in value.items()))
+
+
+def _read_model_info(backend: str, raw: dict) -> tuple[tuple[str, Any], ...]:
+    """`model_info` from a [backends.X] table: litellm capabilities for a model litellm does not know. Same shape
+    and rules as chat_template_kwargs: an inline table with string keys, stored sorted as (key, value) pairs."""
+    value = raw.get("model_info")
+    if value is None:
+        return ()
+    if not isinstance(value, dict):
+        raise ConfigError(f"backend '{backend}' model_info must be a table, "
+                          f"e.g. model_info = {{ supports_function_calling = true }}")
+    for k in value:
+        if not isinstance(k, str):
+            raise ConfigError(f"backend '{backend}' model_info keys must be strings")
     return tuple(sorted((str(k), v) for k, v in value.items()))
 
 
@@ -617,6 +642,7 @@ def load_config(path: Path) -> Config:
                               if b.get("spill_max_prompt") is not None else None),
             priority=int(b["priority"]) if b.get("priority") is not None else None,
             chat_template_kwargs=_read_template_kwargs(name, b),
+            model_info=_read_model_info(name, b),
             aws_region=b.get("aws_region"),
             aws_profile=b.get("aws_profile"),
             drop_params=tuple(b.get("drop_params", ())),

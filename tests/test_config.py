@@ -357,3 +357,20 @@ def test_no_bedrock_stays_inert(tmp_path):
     from saint.config import load_config
     cfg = load_config(_write_cfg_with_cache(tmp_path, ""))
     assert cfg.has_bedrock is False and cfg.bedrock is None
+
+
+def test_load_config_reads_a_backend_model_info_table(tmp_path, monkeypatch):
+    """2026-12-01: model_info reaches the loaded BackendConfig (amazon.ergo-1.0 needs supports_function_calling)."""
+    monkeypatch.setenv("TEST_HOME", str(tmp_path))
+    cfg_path = tmp_path / "config.toml"
+    cfg_path.write_text(EXAMPLE_TOML + '''
+[backends.cloud-ergo]
+provider     = "bedrock"
+model        = "converse/us.amazon.ergo-1.0"
+aws_region   = "us-east-1"
+aws_profile  = "laptop-bedrock"
+model_info   = { supports_function_calling = true, max_input_tokens = 200000 }
+''')
+    cfg = load_config(cfg_path)
+    assert cfg.backends["cloud-ergo"].model_info_map == {"supports_function_calling": True, "max_input_tokens": 200000}
+    assert cfg.backends["cloud-large"].model_info == ()
