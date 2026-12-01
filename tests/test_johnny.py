@@ -191,3 +191,35 @@ def test_provide_telemetry_non_fatal(monkeypatch, capsys):
     from saint import johnny as J
 
     J.provide_telemetry({"seat": "x"})  # should not raise
+
+
+# --- local_only never escapes (2026-12-01: saint-local-text was served by cloud Haiku while its seat read "absent") ---
+
+def _local_only(tmp_path: Path, *, static: bool = True):
+    p = _write_config(tmp_path)                     # while_loading = cloud-small, the escape that leaked
+    s = p.read_text().replace('johnny_role = "coder"', 'johnny_role = "coder"\nlocal_only = true', 1)
+    if not static:                                  # the validator needs johnny_only for a bound backend with no baseline
+        s = s.replace('base_url = "http://127.0.0.1:1234/v1"\n', "", 1).replace('local_only = true', 'local_only = true\njohnny_only = true', 1)
+    p.write_text(s)
+    return load_config(p)
+
+
+@pytest.mark.parametrize("state", ["loading", "absent"])
+def test_local_only_seat_not_ready_stays_local_instead_of_while_loading(tmp_path: Path, state):
+    cfg = _local_only(tmp_path)
+    eff = resolve_for_dispatch(cfg, "local-coder", _Stub(Resolution("coder@boxA", None, None, state, 40, None)))
+    assert eff.backend.name == "local-coder"
+    assert eff.backend.provider == "openai" and eff.backend.base_url == "http://127.0.0.1:1234/v1"
+    assert eff.state_at_dispatch == "static_baseline"
+
+
+def test_local_only_without_a_static_endpoint_is_pool_empty_never_cloud(tmp_path: Path):
+    cfg = _local_only(tmp_path, static=False)
+    eff = resolve_for_dispatch(cfg, "local-coder", _Stub(Resolution("coder@boxA", None, None, "absent", 40, None)))
+    assert eff.backend.name == "local-coder" and eff.state_at_dispatch == "pool_empty"
+
+
+def test_without_local_only_the_while_loading_escape_is_unchanged(tmp_path: Path):
+    cfg = load_config(_write_config(tmp_path))
+    eff = resolve_for_dispatch(cfg, "local-coder", _Stub(Resolution("coder@boxA", None, None, "absent", 40, None)))
+    assert eff.backend.name == "cloud-small" and eff.state_at_dispatch == "while_loading"

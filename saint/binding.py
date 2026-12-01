@@ -120,6 +120,14 @@ def _spill(cfg: Config, b: BackendConfig, resolver: JohnnyResolver, own_seat: st
 
 
 def _fallback(cfg: Config, b: BackendConfig, seat: str | None) -> Effective:
+    if b.local_only:
+        # `local_only` means the turn never leaves this backend — not via on_error (dispatch.py) and not via an escape
+        # either: while_loading and default_on_failure are usually CLOUD (2026-12-01: saint-local-text went to cloud
+        # Haiku while johnny reported its seat absent). Serve the backend's own static local endpoint, and let it fail
+        # if the seat is really down; without one there is nothing local to try → pool_empty (a 503 the client retries).
+        if not b.johnny_only and b.base_url and b.model:
+            return Effective(b, "static_baseline", seat, capabilities=b.static_capabilities)
+        return Effective(b, "pool_empty", seat)
     wl = b.while_loading or cfg.routing.while_loading
     if wl and wl in cfg.backends:
         wlb = cfg.backends[wl]
