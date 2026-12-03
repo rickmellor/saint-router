@@ -7,7 +7,7 @@ SAINT itself stays torch-free; this runs in any torch env and answers
                          NVIDIA prompt-task-and-complexity-classifier probabilities — RETIRED 2026-09-26 (Laya replaced
                          the feature-augmented head); only served with --features, otherwise 410 Gone
     GET  /health, /v1/models
-Usage:  python server.py [--port 8005] [--device cuda|cpu] [--features [--model DIR]]
+Usage:  python server.py [--port 8005] [--device cuda|xpu|cpu] [--features [--model DIR]]
 """
 from __future__ import annotations
 
@@ -27,7 +27,7 @@ LOCK = threading.Lock()
 def main() -> None:
     ap = argparse.ArgumentParser(); ap.add_argument("--port", type=int, default=8005); ap.add_argument("--host", default="127.0.0.1")
     ap.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu"); ap.add_argument("--model", default=None)
-    ap.add_argument("--embed-model", default="/mnt/data/models/nomic-ai/nomic-embed-text-v1.5"); ap.add_argument("--embed-max-tokens", type=int, default=2048)
+    ap.add_argument("--embed-model", default="/mnt/data/models/nomic-ai/nomic-embed-text-v1.5"); ap.add_argument("--embed-max-tokens", type=int, default=2048); ap.add_argument("--embed-batch", type=int, default=8)
     ap.add_argument("--features", action="store_true", help="also load the NVIDIA prompt classifier and serve POST /features (retired 2026-09-26)"); a = ap.parse_args()
     features = None
     if a.features:
@@ -41,15 +41,16 @@ def main() -> None:
 
     from transformers import AutoModel, AutoTokenizer
     etok = AutoTokenizer.from_pretrained(a.embed_model)
-    enet = AutoModel.from_pretrained(a.embed_model, trust_remote_code=True, torch_dtype=torch.float16 if a.device == "cuda" else torch.float32).to(a.device).eval()
+    enet = AutoModel.from_pretrained(a.embed_model, trust_remote_code=True, torch_dtype=torch.float16 if a.device in ("cuda", "xpu") else torch.float32).to(a.device).eval()
 
     def embed(texts: list[str]) -> tuple[list[list[float]], int]:
         out, ntok = [], 0
         with LOCK, torch.no_grad():
-            for i in range(0, len(texts), 8):
-                enc = etok(texts[i:i + 8], return_tensors="pt", padding=True, truncation=True, max_length=a.embed_max_tokens).to(a.device)
+            for i in range(0, len(texts), a.embed_batch):
+                enc = etok(texts[i:i + a.embed_batch], return_tensors="pt", padding=True, truncation=True, max_length=a.embed_max_tokens).to(a.device)
                 m = enc["attention_mask"].unsqueeze(-1); h = enet(**enc)[0].float(); v = (h * m).sum(1) / m.sum(1)
                 out += torch.nn.functional.normalize(v, dim=-1).cpu().tolist(); ntok += int(enc["attention_mask"].sum())
+            if a.device == "xpu": torch.xpu.empty_cache()   # shared 16 GB card (rerank, Laya, watch seat): hand the batch's cache back
         return out, ntok
 
     if features: features(["warm up"])
