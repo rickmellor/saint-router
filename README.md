@@ -195,7 +195,7 @@ backend's static `base_url`/`model`. Otherwise the backend serves its **static b
 (johnny unreachable) or `while_loading` (seat warming up) — and **never blocks** on a
 (multi-minute) load. saint stays fully functional with johnny absent.
 
-**Spill (2026-09-23).** A `johnny_role` backend may list other roles whose seats can serve its requests: `spill = ["coder"]`, `spill_at = 6`. On each dispatch SAINT reads the seat's vLLM `/metrics` (`num_requests_running + num_requests_waiting`, cached ~1 s); at or above `spill_at`, or when the seat is not ready, the least-loaded READY seat among the spill roles serves instead (only if it is actually less loaded). Roles not listed anywhere (e.g. `chat`) are never borrowed. Every spill is recorded (`spilled_from`, `spilled_to`, `seat_load` on the request row; `x-saint-spill` / `x-saint-seat-load` response headers) — `saint spills [-p day]` reports how much balancing is happening. **Drain (2026-09-23):** `saint drain <seat|port|role>` writes `~/.config/saint/drain.json` (re-read every dispatch, no restart): the seat stays up but takes no NEW requests — its role spills to another ready seat (or falls back) and it is never a spill target; `saint drain --list` shows in-flight counts, `saint undrain` reverses it, `/admin/drain` is the HTTP form. `johnny down --drain <seat>` = drain → wait for idle → stop → undrain. **Priority (2026-09-23):** `priority = N` on a backend stamps vLLM's request `priority` (lower = sooner; a seat started with `--scheduling-policy priority` orders its queue by it and preempts lower-priority sequences) — chat 0, coder 5, worker 10, so an interactive turn jumps a fan-out's collectors on whichever seat it lands. A client-sent `priority` wins; cloud providers never see it. **Chat template kwargs (2026-11-23):** `chat_template_kwargs = { reasoning_effort = "medium" }` on a backend sets per-backend defaults for the seat's chat template, delivered in `extra_body` like a client-sent value. Needed because a template's own defaults are invisible to the router: the llama.cpp text seat's template defaults `reasoning_effort` to `xhigh`, so an unpinned Claude Code docs turn produced 433K characters of thinking for 1.5K of text (35 min vs 3 min on a worker seat). Merge rule: the backend's keys first, the client's on top — a client sending only `{"enable_thinking": false}` still gets the backend's `reasoning_effort`. Never sent to `anthropic`/`bedrock` (they reject it), so it is a config error there and on a pool (set it on the members). When a request SPILLS to another role's seat, the requesting backend's own value applies — the spill only swaps endpoint + model.
+**Spill (2026-09-23).** A `johnny_role` backend may list other roles whose seats can serve its requests: `spill = ["coder"]`, `spill_at = 6`. On each dispatch SAINT reads the seat's vLLM `/metrics` (`num_requests_running + num_requests_waiting`, cached ~1 s); at or above `spill_at`, or when the seat is not ready, the least-loaded READY seat among the spill roles serves instead (only if it is actually less loaded). Roles not listed anywhere (e.g. `chat`) are never borrowed. Every spill is recorded (`spilled_from`, `spilled_to`, `seat_load` on the request row; `x-saint-spill` / `x-saint-seat-load` response headers) — `saint spills [-p day]` reports how much balancing is happening. **Drain (2026-09-23):** `saint drain <seat|port|role>` writes `~/.config/saint/drain.json` (re-read every dispatch, no restart): the seat stays up but takes no NEW requests — its role spills to another ready seat (or falls back) and it is never a spill target; `saint drain --list` shows in-flight counts, `saint undrain` reverses it, `/admin/drain` is the HTTP form. `johnny down --drain <seat>` = drain → wait for idle → stop → undrain. **Priority (2026-09-23):** `priority = N` on a backend stamps vLLM's request `priority` (lower = sooner; a seat started with `--scheduling-policy priority` orders its queue by it and preempts lower-priority sequences) — chat 0, coder 5, worker 10, so an interactive turn jumps a fan-out's collectors on whichever seat it lands. A client-sent `priority` wins; cloud providers never see it. **Chat template kwargs (2026-11-23):** `chat_template_kwargs = { reasoning_effort = "medium" }` on a backend sets per-backend defaults for the seat's chat template, delivered in `extra_body` like a client-sent value. Needed because a template's own defaults are invisible to the router: the llama.cpp text seat's template defaults `reasoning_effort` to `xhigh`, so an unpinned Claude Code docs turn produced 433K characters of thinking for 1.5K of text (35 min vs 3 min on a worker seat). Merge rule, per key: the backend's keys first, the `X-Inference-Thinking` header's on top of those, the client's own body keys on top of everything — a client sending only `{"enable_thinking": false}` still gets the backend's `reasoning_effort`. Never sent to `anthropic`/`bedrock` (they reject it), so it is a config error there and on a pool (set it on the members). When a request SPILLS to another role's seat, the requesting backend's own value applies — the spill only swaps endpoint + model.
 
 - Integration is over johnny's **CLI** (`johnny resolve`/`up`) or its **HTTP daemon** —
   never a library import, so saint keeps running standalone (and stays LiteLLM-isolated).
@@ -203,6 +203,38 @@ backend's static `base_url`/`model`. Otherwise the backend serves its **static b
   the override or the static baseline would serve.
 - saint **provides** per-request latency / TTFT / tokens to johnny's telemetry ingest
   spool (best-effort, non-fatal). See the `[johnny]` block in `config.example.toml`.
+
+### Client thinking control — `X-Inference-Thinking`
+
+A client may send the request header `X-Inference-Thinking` on `POST /v1/messages` and
+`POST /v1/chat/completions` to ask a seat for a thinking level without spelling out the vLLM
+`chat_template_kwargs` extension. Same family as `X-Inference-Origin/-Job/-Session`: SAINT reads
+it and it is **never forwarded upstream**. The value is case-insensitive, whitespace ignored:
+
+| header value | applied `chat_template_kwargs` |
+|---|---|
+| `off` | `{"enable_thinking": false}` |
+| `low` / `medium` / `high` / `xhigh` | `{"enable_thinking": true, "reasoning_effort": "<value>"}` |
+| `default`, empty, or header absent | nothing |
+| anything else | nothing, and ONE warning per distinct bad value per process (not per request) |
+
+Precedence is **per key**: the client's own body `chat_template_kwargs` beats the header, which
+beats the backend's config default. A non-dict client `chat_template_kwargs` keeps its old
+behaviour (passed through untouched) and the header is then not applied.
+
+**Eligibility:** only an OpenAI-compatible LOCAL seat — `provider = "openai"` with a local
+base_url host (loopback, RFC1918, `.home.arpa`, or a single-label name). Cloud providers reject
+the key and a remote OpenAI-compatible endpoint (`https://routellm.abacus.ai/v1`) is not ours to
+reconfigure, so the header is ignored there: nothing applied, nothing forwarded. The backend that
+finally serves decides — after spill, `on_error` and pool selection.
+
+Both endpoints answer with `X-Inference-Thinking-Applied` (streaming and not) whenever the request
+carried the header: `enable_thinking=false` for `off`, `reasoning_effort=<value>` for a level, and
+`none` when the header contributed nothing (`default`, a bad value, an ineligible backend, or a
+client body that already set every key it would have set). It reports the HEADER's contribution
+after precedence, so header `medium` against a body `{"reasoning_effort": "high"}` answers
+`enable_thinking=true`. No header in, no header out. Parsing, mapping, precedence and eligibility
+are pure functions in `saint/thinking.py`; tests in `tests/test_thinking_header.py`.
 
 ## Health — `GET /health`
 

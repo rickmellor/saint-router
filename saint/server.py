@@ -19,6 +19,7 @@ from saint.johnny import build_resolver, provide_telemetry
 from saint.prefixes import UnknownPrefixError
 from saint.router import SAINT_AUTO, decide_route, dispatch_non_streaming
 from saint import savings as _savings
+from saint import thinking as _thinking
 from saint.backends import call_embeddings
 from saint.dispatch import BedrockRuntime, dispatch_candidates, run_candidates
 from saint.route_cache import Breaker, RouteCaches, TTLCache
@@ -310,9 +311,25 @@ def _retrain_reason() -> str | None:
     return _RETRAIN_CACHE["reason"]  # type: ignore[return-value]
 
 
-def _route_headers(decision, served: str, eff) -> dict[str, str]:
+def _thinking_applied(raw: str | None, kwargs: dict[str, Any] | None, backend,
+                      client_ctk: Any) -> dict[str, str]:
+    """The `X-Inference-Thinking-Applied` response header, as a (possibly empty) header dict.
+    Nothing at all when the request carried no such header. Otherwise it reports what the HEADER
+    contributed to the backend that SERVED the request — `none` when it contributed nothing,
+    because the value was `default`/bad, the backend may not take template kwargs (cloud, or a
+    remote OpenAI-compatible endpoint), or the client's own body already set every key."""
+    if raw is None:
+        return {}
+    eligible = _thinking.thinking_eligible(backend) if backend is not None else False
+    return {_thinking.APPLIED_HEADER: _thinking.applied_thinking_header(
+        kwargs if eligible else None, client_ctk)}
+
+
+def _route_headers(decision, served: str, eff,
+                   thinking: dict[str, str] | None = None) -> dict[str, str]:
     """Routing metadata surfaced on every response (OpenRouter-style, always on).
-    Lets clients see why they got routed without reading the request log."""
+    Lets clients see why they got routed without reading the request log. `thinking` is
+    `_thinking_applied(...)` for the backend that actually served."""
     h = {
         "x-saint-request-id": decision.request_id,
         "x-saint-backend": served,
@@ -346,6 +363,7 @@ def _route_headers(decision, served: str, eff) -> dict[str, str]:
         h["x-saint-seat-load"] = str(eff.seat_load)
     if eff is not None and getattr(eff, "drained", None):
         h["x-saint-drain"] = eff.drained
+    h.update(thinking or {})
     return {k: _header_safe(v) for k, v in h.items()}
 
 
@@ -735,6 +753,16 @@ def build_app(cfg: Config, *, db_path: Path) -> FastAPI:
         # hybrid-usage/1 attribution: recorded on the log row, never forwarded upstream. Computed
         # once per request — it labels the request, it does not route it.
         attr = _usage.attribution(request.headers, cfg)
+        # X-Inference-Thinking: same family — never forwarded upstream, it only becomes template
+        # kwargs, and only for the LOCAL seat that finally serves (backends._shape_request).
+        thinking_raw = request.headers.get(_thinking.THINKING_HEADER)
+        thinking_kwargs = _thinking.parse_thinking_header(thinking_raw)
+        thinking_client_ctk = body.get("chat_template_kwargs")
+
+        def _thinking_hdrs(eff_c) -> dict[str, str]:
+            # The backend that ANSWERED decides — after spill / on_error / pool selection.
+            return _thinking_applied(thinking_raw, thinking_kwargs,
+                                     getattr(eff_c, "backend", None), thinking_client_ctk)
 
         # Reserved savings report — returned as the completion, no routing/LLM/cost (like
         # saint-explain). Two triggers, both a "prompt-time hint" the caller controls:
@@ -801,6 +829,7 @@ def build_app(cfg: Config, *, db_path: Path) -> FastAPI:
                     tools=tools, tool_choice=tool_choice,
                     extra_params=extra or None,
                     effective_backend=eff_c.backend,
+                    thinking_kwargs=thinking_kwargs,
                 )
                 try:
                     first = await upstream_c.__anext__()
@@ -908,7 +937,8 @@ def build_app(cfg: Config, *, db_path: Path) -> FastAPI:
                                   served=served_final)
 
             return StreamingResponse(gen(), media_type="text/event-stream",
-                                     headers=_route_headers(decision, served_final, eff_final))
+                                     headers=_route_headers(decision, served_final, eff_final,
+                                                            _thinking_hdrs(eff_final)))
 
         started = time.monotonic()
 
@@ -916,6 +946,7 @@ def build_app(cfg: Config, *, db_path: Path) -> FastAPI:
             return await dispatch_non_streaming(
                 cfg, decision, messages, tools=tools, tool_choice=tool_choice,
                 extra_params=extra or None, effective_backend=eff_c.backend,
+                thinking_kwargs=thinking_kwargs,
             )
 
         result, error_kind, last_eff = await run_candidates(
@@ -972,7 +1003,7 @@ def build_app(cfg: Config, *, db_path: Path) -> FastAPI:
         _tw_emit(api="openai", attr=attr, request=request, backend=served, model=model_field,
                  calls=calls_from_openai_payload(payload))
         return JSONResponse(content=payload,
-                            headers=_route_headers(decision, served, eff))
+                            headers=_route_headers(decision, served, eff, _thinking_hdrs(eff)))
 
     @app.post("/v1/messages")
     async def anthropic_messages_endpoint(request: Request) -> Any:
@@ -991,6 +1022,13 @@ def build_app(cfg: Config, *, db_path: Path) -> FastAPI:
         body = await request.json()
         # hybrid-usage/1 attribution: recorded on the log row, never forwarded upstream.
         attr = _usage.attribution(request.headers, cfg)
+        # X-Inference-Thinking: same family — never forwarded upstream, it only becomes template
+        # kwargs on the LOCAL seat that finally serves. The Messages surface has no
+        # chat_template_kwargs field (build_dispatch_params whitelists params, so a client-sent one
+        # is dropped like any other unknown key), so nothing of the client's competes with the
+        # header here; the precedence question only arises on /v1/chat/completions.
+        thinking_raw = request.headers.get(_thinking.THINKING_HEADER)
+        thinking_kwargs = _thinking.parse_thinking_header(thinking_raw)
         client_model = body.get("model") or ""
         if body.get("max_tokens") is None:
             return anthropic_error(400, "invalid_request_error", "max_tokens is required")
@@ -1066,6 +1104,11 @@ def build_app(cfg: Config, *, db_path: Path) -> FastAPI:
                     pass
             return out_p
 
+        def _thinking_hdrs(eff_c) -> dict[str, str]:
+            # The backend that ANSWERED decides — after spill / on_error / pool selection.
+            return _thinking_applied(thinking_raw, thinking_kwargs,
+                                     getattr(eff_c, "backend", None), None)
+
         def _refresh_affinity(served: str, eff=None):
             # Record the backend that actually minted this turn's thinking, so later
             # turns (even pinned ones, which decide_route leaves label-less) know the
@@ -1129,7 +1172,8 @@ def build_app(cfg: Config, *, db_path: Path) -> FastAPI:
             async def _attempt_stream(eff_c):
                 upstream_c = await call_backend_messages(eff_c.backend,
                                                          params=_params_for(eff_c),
-                                                         stream=True)
+                                                         stream=True,
+                                                         thinking_kwargs=thinking_kwargs)
                 it = upstream_c.__aiter__()
                 try:
                     first = await it.__anext__()
@@ -1217,11 +1261,12 @@ def build_app(cfg: Config, *, db_path: Path) -> FastAPI:
 
             return StreamingResponse(
                 gen(), media_type="text/event-stream",
-                headers=_route_headers(decision, result.backend, result.eff))
+                headers=_route_headers(decision, result.backend, result.eff,
+                                       _thinking_hdrs(result.eff)))
 
         async def _attempt(eff_c):
             return await call_backend_messages(eff_c.backend, params=_params_for(eff_c),
-                                               stream=False)
+                                               stream=False, thinking_kwargs=thinking_kwargs)
 
         result, error_kind, last_eff = await run_candidates(
             cfg=cfg, candidates=candidates, rid=rid,
@@ -1259,7 +1304,8 @@ def build_app(cfg: Config, *, db_path: Path) -> FastAPI:
         _tw_emit(api="anthropic", attr=attr, request=request, backend=result.backend,
                  model=client_model, calls=calls_from_anthropic_payload(payload))
         return JSONResponse(content=payload,
-                            headers=_route_headers(decision, result.backend, result.eff))
+                            headers=_route_headers(decision, result.backend, result.eff,
+                                                   _thinking_hdrs(result.eff)))
 
     @app.post("/v1/messages/count_tokens")
     async def anthropic_count_tokens(request: Request) -> Any:

@@ -21,6 +21,7 @@ litellm_patches.apply()
 import re
 
 from saint.config import BackendConfig
+from saint.thinking import merge_thinking_kwargs, thinking_eligible
 
 _CLAUDE5_NO_TEMPERATURE = re.compile(r"claude-(sonnet|opus|fable|haiku)-5(\b|[-.])")
 from saint.route_cache import content_text
@@ -218,10 +219,15 @@ def _provider_kwargs(backend: BackendConfig) -> dict[str, Any]:
     return kw
 
 
-def _shape_request(backend: BackendConfig, kwargs: dict[str, Any]) -> dict[str, Any]:
+def _shape_request(backend: BackendConfig, kwargs: dict[str, Any],
+                   thinking_kwargs: dict[str, Any] | None = None) -> dict[str, Any]:
     """Per-backend request shaping: drop model-forbidden params; inject a default
     max_tokens only when the client omitted one (Bedrock/Anthropic require it); merge the
-    backend's `chat_template_kwargs` defaults under the client's own."""
+    backend's `chat_template_kwargs` defaults under the client's own.
+
+    `thinking_kwargs` is what the client's `X-Inference-Thinking` request header asked for
+    (saint/thinking.py); it is merged BETWEEN the two — and only for a backend that may take
+    template kwargs at all (see `thinking.thinking_eligible`)."""
     for k in backend.drop_params:
         kwargs.pop(k, None)
     # Anthropic rejects `temperature` outright on the Claude 5 family ("`temperature` is
@@ -239,15 +245,20 @@ def _shape_request(backend: BackendConfig, kwargs: dict[str, Any]) -> dict[str, 
     # A backend may set defaults in config (`chat_template_kwargs = { reasoning_effort = "medium" }`)
     # because a seat's chat template has its own defaults that hurt — the RTX text seat's template
     # defaults reasoning_effort to `xhigh`, so an unpinned Claude Code docs turn wrote 433K chars of
-    # thinking for 1.5K of text (2026-11-23). Merge rule: backend defaults first, the client's keys
-    # on top, so a client that only sends `{"enable_thinking": false}` still gets the backend's
-    # reasoning_effort. A non-dict client value is passed through untouched, as before.
+    # thinking for 1.5K of text (2026-11-23). Three layers, merged PER KEY: the backend's config
+    # defaults, the keys the `X-Inference-Thinking` header asked for on top of those, then the
+    # client's own body keys on top of everything — so a client that only sends
+    # `{"enable_thinking": false}` still gets the backend's reasoning_effort, and a client that
+    # already names a key keeps it. A non-dict client value is passed through untouched, as before,
+    # and then the header is not applied at all (see thinking.merge_thinking_kwargs).
     ctk = kwargs.pop("chat_template_kwargs", None)
+    # An eligible backend only: a remote OpenAI-compatible endpoint or a cloud provider must never
+    # have its thinking settings restocked by a header SAINT did not route to it (thinking.py).
+    if not thinking_eligible(backend):
+        thinking_kwargs = None
     if backend.provider not in ("anthropic", "bedrock"):
-        if isinstance(ctk, dict):
-            merged = {**backend.chat_template_kwargs_map, **ctk}
-        elif ctk is None:
-            merged = backend.chat_template_kwargs_map
+        if ctk is None or isinstance(ctk, dict):
+            merged = merge_thinking_kwargs(backend.chat_template_kwargs_map, thinking_kwargs, ctk)
         else:
             merged = ctk                        # not a dict: pass through unchanged, no merge
         if merged:
@@ -275,12 +286,15 @@ async def call_backend(
     tools: list[dict[str, Any]] | None = None,
     tool_choice: Any = None,
     extra_params: dict[str, Any] | None = None,
+    thinking_kwargs: dict[str, Any] | None = None,
 ) -> Any:
     """Dispatch a chat completion to a backend via the LiteLLM SDK.
 
     For stream=True, returns an async generator of chunks (litellm's CustomStreamWrapper).
     For stream=False, returns the response object.
-    """
+
+    `thinking_kwargs` carries the `X-Inference-Thinking` header's request (already parsed by
+    saint/thinking.py); it is dropped for a backend that may not take template kwargs."""
     kwargs: dict[str, Any] = {
         "model": _resolve_model_id(backend),
         "messages": messages,
@@ -295,17 +309,19 @@ async def call_backend(
     if extra_params:
         for k, v in extra_params.items():
             kwargs.setdefault(k, v)
-    return await litellm.acompletion(**_shape_request(backend, kwargs))
+    return await litellm.acompletion(**_shape_request(backend, kwargs, thinking_kwargs))
 
 
 async def call_backend_messages(backend: BackendConfig, *, params: dict[str, Any],
-                                stream: bool) -> Any:
+                                stream: bool,
+                                thinking_kwargs: dict[str, Any] | None = None) -> Any:
     """Dispatch an Anthropic Messages API request via litellm's anthropic interface.
 
     Native passthrough for anthropic/bedrock backends; openai-compatible backends go
     through litellm's messages→completion translation. Returns an
     AnthropicMessagesResponse, or an async iterator of Anthropic-format SSE bytes when
-    stream=True."""
+    stream=True. `thinking_kwargs` is the `X-Inference-Thinking` header's request, same as
+    `call_backend`."""
     model_id = _resolve_model_id(backend)
     if backend.provider == "openai" and backend.base_url:
         # litellm's Messages bridge sends `openai/…` models to the OpenAI *Responses* API
@@ -319,7 +335,7 @@ async def call_backend_messages(backend: BackendConfig, *, params: dict[str, Any
         **params,
     }
     return await litellm.anthropic.messages.acreate(
-        stream=stream, **_shape_request(backend, kwargs))
+        stream=stream, **_shape_request(backend, kwargs, thinking_kwargs))
 
 
 async def call_embeddings(backend: BackendConfig, input: Any) -> Any:

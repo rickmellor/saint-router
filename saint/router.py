@@ -496,13 +496,14 @@ async def dispatch_non_streaming(
     *, tools: list[dict] | None = None, tool_choice: Any = None,
     extra_params: dict[str, Any] | None = None,
     effective_backend: BackendConfig | None = None,
+    thinking_kwargs: dict[str, Any] | None = None,
 ) -> Any:
     backend, out_messages, out_tools = _prepare_dispatch(
         cfg, decision, messages, tools, effective_backend)
     return await call_backend(
         backend, messages=out_messages, stream=False,
         tools=out_tools, tool_choice=tool_choice,
-        extra_params=extra_params,
+        extra_params=extra_params, thinking_kwargs=thinking_kwargs,
     )
 
 
@@ -511,11 +512,12 @@ async def dispatch_streaming(
     *, tools: list[dict] | None = None, tool_choice: Any = None,
     extra_params: dict[str, Any] | None = None,
     effective_backend: BackendConfig | None = None,
+    thinking_kwargs: dict[str, Any] | None = None,
 ) -> Any:
     backend, out_messages, out_tools = _prepare_dispatch(
         cfg, decision, messages, tools, effective_backend)
     return await call_backend(
         backend, messages=out_messages, stream=True,
         tools=out_tools, tool_choice=tool_choice,
-        extra_params=extra_params,
+        extra_params=extra_params, thinking_kwargs=thinking_kwargs,
     )
