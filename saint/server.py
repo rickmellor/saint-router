@@ -321,6 +321,12 @@ def _thinking_applied(raw: str | None, kwargs: dict[str, Any] | None, backend,
     if raw is None:
         return {}
     eligible = _thinking.thinking_eligible(backend) if backend is not None else False
+    # Report the level the seat actually got: a backend's reasoning_effort_map may translate it (medium -> low).
+    effort_map = dict(getattr(backend, "reasoning_effort_map", ()) or ()) if backend is not None else {}
+    if eligible and effort_map and isinstance(kwargs, dict):
+        effort = kwargs.get("reasoning_effort")
+        if isinstance(effort, str) and effort.strip().lower() in effort_map:
+            kwargs = {**kwargs, "reasoning_effort": effort_map[effort.strip().lower()]}
     return {_thinking.APPLIED_HEADER: _thinking.applied_thinking_header(
         kwargs if eligible else None, client_ctk)}
 

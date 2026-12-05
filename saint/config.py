@@ -61,6 +61,11 @@ class BackendConfig:
     # Never sent to anthropic/bedrock. See saint/backends.py::_shape_request. (Values pass through
     # as TOML gave them; a nested table would make the instance unhashable — nothing hashes these.)
     chat_template_kwargs: tuple[tuple[str, Any], ...] = ()
+    # Per-backend translation of `reasoning_effort` VALUES, applied to whatever the merge produced (config default,
+    # X-Inference-Thinking header, or the client's own body): `reasoning_effort_map = { medium = "low" }` for a seat
+    # whose chat template has no such level (2026-12-04: Qwen4-35B-A3B accepts only xhigh|high|low|off and answers
+    # 400 "Unexpected reasoning effort medium"). Sorted pairs, same reason as chat_template_kwargs.
+    reasoning_effort_map: tuple[tuple[str, str], ...] = ()
     # litellm capabilities for a model litellm's own table does not know (2026-12-01: Bedrock's amazon.ergo-1.0 —
     # litellm refused `tools` for it, or with drop_params silently dropped them, although the model does tool use).
     # A TOML inline table, e.g. model_info = { supports_function_calling = true, max_input_tokens = 200000 };
@@ -320,6 +325,17 @@ def _read_template_kwargs(backend: str, raw: dict) -> tuple[tuple[str, Any], ...
         if not isinstance(k, str):
             raise ConfigError(f"backend '{backend}' chat_template_kwargs keys must be strings")
     return tuple(sorted((str(k), v) for k, v in value.items()))
+
+
+def _read_effort_map(backend: str, raw: dict) -> tuple[tuple[str, str], ...]:
+    """`reasoning_effort_map` from a [backends.X] table: an inline table of level -> level, strings both ways."""
+    value = raw.get("reasoning_effort_map")
+    if value is None:
+        return ()
+    if not isinstance(value, dict) or not all(isinstance(k, str) and isinstance(v, str) for k, v in value.items()):
+        raise ConfigError(f"backend '{backend}' reasoning_effort_map must be a table of strings, "
+                          f'e.g. reasoning_effort_map = {{ medium = "low" }}')
+    return tuple(sorted((k.strip().lower(), v.strip().lower()) for k, v in value.items()))
 
 
 def _read_model_info(backend: str, raw: dict) -> tuple[tuple[str, Any], ...]:
@@ -642,6 +658,7 @@ def load_config(path: Path) -> Config:
                               if b.get("spill_max_prompt") is not None else None),
             priority=int(b["priority"]) if b.get("priority") is not None else None,
             chat_template_kwargs=_read_template_kwargs(name, b),
+            reasoning_effort_map=_read_effort_map(name, b),
             model_info=_read_model_info(name, b),
             aws_region=b.get("aws_region"),
             aws_profile=b.get("aws_profile"),

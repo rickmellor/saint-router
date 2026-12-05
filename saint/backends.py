@@ -261,6 +261,12 @@ def _shape_request(backend: BackendConfig, kwargs: dict[str, Any],
             merged = merge_thinking_kwargs(backend.chat_template_kwargs_map, thinking_kwargs, ctk)
         else:
             merged = ctk                        # not a dict: pass through unchanged, no merge
+        # reasoning_effort_map: a seat whose template lacks a level gets the mapped one, whoever asked for it.
+        effort_map = dict(getattr(backend, "reasoning_effort_map", ()) or ())
+        if effort_map and isinstance(merged, dict):
+            effort = merged.get("reasoning_effort")
+            if isinstance(effort, str) and effort.strip().lower() in effort_map:
+                merged = {**merged, "reasoning_effort": effort_map[effort.strip().lower()]}
         if merged:
             extra = dict(kwargs.get("extra_body") or {})
             extra.setdefault("chat_template_kwargs", merged)

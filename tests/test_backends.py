@@ -132,3 +132,28 @@ def test_shape_request_strips_temperature_for_claude5():
     # local seats untouched
     bl = mk("local-chat", "openai", "x", base_url="http://localhost:8002/v1")
     assert _shape_request(bl, {"model": "x", "temperature": 0.2})["temperature"] == 0.2
+
+
+def test_reasoning_effort_map_translates_header_client_and_default_values():
+    """A seat whose template has no `medium` (Qwen4-35B-A3B) gets `low`, whoever asked: the X-Inference-Thinking
+    header, the client's own chat_template_kwargs, or the backend's config default. Other levels pass through."""
+    from saint.backends import _shape_request
+    from saint.config import BackendConfig
+
+    def seat(**kw):
+        return BackendConfig(name="local-w", provider="openai", model="m", api_key_env=None, api_key="k",
+                             base_url="http://localhost:8002/v1", aliases=(), timeout_s=60,
+                             reasoning_effort_map=(("medium", "low"),), **kw)
+
+    def effort(kwargs):
+        return kwargs["extra_body"]["chat_template_kwargs"].get("reasoning_effort")
+
+    hdr = {"enable_thinking": True, "reasoning_effort": "medium"}
+    assert effort(_shape_request(seat(), {"model": "m"}, thinking_kwargs=hdr)) == "low"
+    assert effort(_shape_request(seat(), {"model": "m", "chat_template_kwargs": {"reasoning_effort": "MEDIUM"}})) == "low"
+    assert effort(_shape_request(seat(chat_template_kwargs=(("reasoning_effort", "medium"),)), {"model": "m"})) == "low"
+    high = {"enable_thinking": True, "reasoning_effort": "high"}
+    assert effort(_shape_request(seat(), {"model": "m"}, thinking_kwargs=high)) == "high"
+    plain = BackendConfig(name="local-p", provider="openai", model="m", api_key_env=None, api_key="k",
+                          base_url="http://localhost:8002/v1", aliases=(), timeout_s=60)
+    assert effort(_shape_request(plain, {"model": "m"}, thinking_kwargs=hdr)) == "medium"
