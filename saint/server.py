@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import json
 import os
 import sys
@@ -27,6 +28,35 @@ from saint.sizing import estimate_request_tokens, requested_output_tokens
 from saint.storage import LogRow, build_log_row, log_request, open_db
 from saint import usage as _usage
 
+
+# How long a /status johnny inventory stays fresh. `johnny status --json` shells out (~1 s),
+# so it is cached on app.state rather than re-run per request; concurrent callers share one run.
+_JOHNNY_INV_TTL_S = 5.0
+
+
+def _johnny_inventory() -> tuple[dict, str | None, set]:
+    """Best-effort johnny inventory: model -> {context, state, gpus}, the active profile, and the
+    set of every GPU any seat holds. SYNC (it shells out to the johnny CLI, ~1 s) — async callers
+    must run it with `asyncio.to_thread` so the event loop stays free. On any failure, ({}, None, set())."""
+    import json as _json
+    import subprocess as _sp
+
+    inv: dict[str, dict[str, Any]] = {}
+    profile = None
+    all_gpus: set = set()
+    try:
+        p = _sp.run(["johnny", "status", "--json"], capture_output=True, text=True, timeout=5)
+        if p.returncode == 0:
+            jd = _json.loads(p.stdout)
+            profile = jd.get("profile")
+            for s in jd.get("seats", []):
+                all_gpus.update(s.get("gpus") or [])
+                if s.get("model"):
+                    inv[s["model"]] = {"context": s.get("native_context"),
+                                       "state": s.get("state"), "gpus": s.get("gpus") or []}
+    except Exception:
+        pass
+    return inv, profile, all_gpus
 
 
 def _is_billing(error_kind) -> bool:
@@ -457,6 +487,8 @@ def build_app(cfg: Config, *, db_path: Path) -> FastAPI:
     from collections import deque as _deque
     app.state.recent_decisions = _deque(maxlen=300)   # per-request routing outcomes for /decisions
     app.state.bedrock_state = BedrockRuntime()
+    app.state.johnny_inv = None            # cached (time.monotonic(), (inv, profile, all_gpus)) for /status
+    app.state.johnny_inv_lock = asyncio.Lock()   # makes concurrent /status callers share ONE subprocess run
     if cfg.has_bedrock:
         from saint.bedrock_auth import apply_bedrock_auth_patch
         apply_bedrock_auth_patch()
@@ -652,25 +684,18 @@ def build_app(cfg: Config, *, db_path: Path) -> FastAPI:
         """The full 'available choices' map for clients (e.g. input): every routable backend
         with its kind, live johnny state, model, context window, price, and a cost rank.
         Local seats are resolved live via johnny; cloud tiers come from config/auto-config."""
-        import json as _json
-        import subprocess as _sp
-
-        # johnny inventory (best-effort): model -> {context, state} + the active profile
-        inv: dict[str, dict[str, Any]] = {}
-        profile = None
-        all_gpus: set = set()
-        try:
-            p = _sp.run(["johnny", "status", "--json"], capture_output=True, text=True, timeout=5)
-            if p.returncode == 0:
-                jd = _json.loads(p.stdout)
-                profile = jd.get("profile")
-                for s in jd.get("seats", []):
-                    all_gpus.update(s.get("gpus") or [])
-                    if s.get("model"):
-                        inv[s["model"]] = {"context": s.get("native_context"),
-                                           "state": s.get("state"), "gpus": s.get("gpus") or []}
-        except Exception:
-            pass
+        # johnny inventory (best-effort): model -> {context, state} + the active profile. Cached
+        # because the johnny CLI shell-out takes ~1 s; off the event loop via to_thread so /health
+        # and everything else keep serving while it runs. The lock makes simultaneous callers share
+        # one shell-out rather than each spawning their own.
+        cached = app.state.johnny_inv
+        if cached is None or (time.monotonic() - cached[0]) >= _JOHNNY_INV_TTL_S:
+            async with app.state.johnny_inv_lock:
+                cached = app.state.johnny_inv      # re-check: another caller may have just refreshed
+                if cached is None or (time.monotonic() - cached[0]) >= _JOHNNY_INV_TTL_S:
+                    cached = (time.monotonic(), await asyncio.to_thread(_johnny_inventory))
+                    app.state.johnny_inv = cached
+        inv, profile, all_gpus = cached[1]
 
         # Electricity pricing for local seats: seat_watts × $/kWh ÷ (tok/s × 3.6) = $/Mtok.
         # seat_watts = its GPUs at full load + a per-seat share of the host's non-GPU base.

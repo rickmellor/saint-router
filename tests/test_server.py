@@ -1,6 +1,9 @@
+import asyncio
 import json
+import time
 from unittest.mock import AsyncMock, patch
 
+import pytest
 from fastapi.testclient import TestClient
 
 from saint.server import build_app
@@ -531,3 +534,78 @@ def test_health_with_johnny_counts_ready_seats_and_static_only_when_strict(tmp_p
     assert by_ep["http://x"]["counted"] is False and by_ep["http://x"]["ok"] is False
     assert by_ep["http://x"]["state"] == "loading" or by_ep["http://x"]["state"] == "static"
     assert strict.status_code == 503 and strict.json()["status"] == "degraded"
+
+
+# --------------------------------------------------------------------------- /status
+
+def _inv_stub(*, calls: list, delay_s: float = 0.0):
+    """Stand-in for saint.server._johnny_inventory: counts invocations, optionally slow (sync,
+    like the real one — /status runs it in a worker thread)."""
+    def _fake():
+        calls.append(time.monotonic())
+        if delay_s:
+            time.sleep(delay_s)
+        return ({"glm-4.7-flash": {"context": 131072, "state": "ready", "gpus": ["GPU 0"]}},
+                "coder", {"GPU 0"})
+    return _fake
+
+
+def test_status_caches_johnny_inventory_for_the_ttl(tmp_path):
+    """Two /status calls inside the TTL shell out to johnny ONCE; invalidating the cache
+    (app.state.johnny_inv = None) makes the next one refresh again."""
+    app = build_app(_cfg(), db_path=tmp_path / "log.sqlite")
+    client = TestClient(app)
+    calls: list[float] = []
+    with patch("saint.server._johnny_inventory", _inv_stub(calls=calls)):
+        assert client.get("/status").status_code == 200
+        assert client.get("/status").status_code == 200
+        assert len(calls) == 1, "inventory re-run inside the TTL"
+        assert app.state.johnny_inv is not None and app.state.johnny_inv[1][1] == "coder"
+
+        app.state.johnny_inv = None                     # invalidate (stale/forced refresh)
+        assert client.get("/status").json()["profile"] == "coder"
+        assert len(calls) == 2, "inventory not refreshed after invalidation"
+
+
+@pytest.mark.anyio
+async def test_status_does_not_block_the_event_loop(tmp_path):
+    """The ~1 s johnny shell-out must not stall the loop: with the inventory patched to sleep
+    0.5 s, /status and a 0.05 s marker start together and the marker must finish FIRST — only
+    true if the sleep ran off the loop (asyncio.to_thread) instead of inside the handler."""
+    import httpx
+
+    app = build_app(_cfg(), db_path=tmp_path / "log.sqlite")
+    calls: list[float] = []
+    order: list[str] = []
+
+    async def _marker():
+        await asyncio.sleep(0.05)
+        order.append("marker")
+
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://t") as client:
+        with patch("saint.server._johnny_inventory", _inv_stub(calls=calls, delay_s=0.5)):
+            async with asyncio.timeout(10):                       # per-test deadline
+                t0 = time.monotonic()
+                marker = asyncio.create_task(_marker())
+                resp = await client.get("/status")
+                order.append("status")
+                await marker
+                assert resp.status_code == 200
+                assert order == ["marker", "status"], order
+                assert time.monotonic() - t0 >= 0.4, "the inventory sleep was skipped, not off-loop"
+
+
+def test_status_response_shape_is_unchanged(tmp_path):
+    """The cache must not change the response: same keys, and the inventory still feeds
+    profile / per-seat context and GPU count."""
+    app = build_app(_cfg(), db_path=tmp_path / "log.sqlite")
+    client = TestClient(app)
+    calls: list[float] = []
+    with patch("saint.server._johnny_inventory", _inv_stub(calls=calls)):
+        body = client.get("/status").json()
+    assert set(body) == {"profile", "choices", "toolwatch"}
+    assert body["profile"] == "coder"
+    ids = {c["id"] for c in body["choices"]}
+    assert "saint-auto" in ids and "saint-cloud-large" in ids
+    cloud = next(c for c in body["choices"] if c["id"] == "saint-cloud-large")
+    assert cloud["kind"] == "cloud" and cloud["rank"] >= 100
