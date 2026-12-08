@@ -731,10 +731,9 @@ def build_app(cfg: Config, *, db_path: Path) -> FastAPI:
         targets = sorted({b.johnny_target for b in seats})
         resolved = dict(zip(targets, await asyncio.gather(
             *(asyncio.to_thread(resolver.resolve, t) for t in targets)))) if resolver else {}
-        eps = sorted({(resolved.get(b.johnny_target).endpoint if resolved.get(b.johnny_target) else None)
-                      or b.base_url for b in seats})
-        # None in `eps` (a seat with no endpoint at all) is fine: it is one extra thread doing
-        # what _seat_maxlen(None) would do instantly, and the loop's lookup misses -> None, the same.
+        eps = sorted({ep for ep in (
+            (resolved.get(b.johnny_target).endpoint if resolved.get(b.johnny_target) else None) or b.base_url
+            for b in seats) if ep})       # a seat with no endpoint at all is skipped: its lookup misses -> None
         maxlens = dict(zip(eps, await asyncio.gather(
             *(asyncio.to_thread(_seat_maxlen, ep) for ep in eps)))) if eps else {}
 
