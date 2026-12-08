@@ -353,3 +353,44 @@ def test_cold_failure_returns_none_and_caches_nothing():
     assert r.calls == 1
     assert r.resolve("coder") is None
     assert r.calls == 2                       # a failure is not cached; the next call retries
+
+
+# --- a single not-ready answer is confirmed before it is believed, and is not kept for long ---
+
+def _res_state(state):
+    from saint.johnny import Resolution
+    return Resolution(seat="s", endpoint="http://x/v1", model="m", state=state, eta_s=None,
+                      queue_depth=None, capabilities=None)
+
+
+class _ScriptedResolver:
+    def __new__(cls, answers, ttl=30.0):
+        from saint.johnny import _CachingResolver
+
+        class R(_CachingResolver):
+            def __init__(self):
+                super().__init__(ttl)
+                self.answers = list(answers)
+                self.calls = 0
+
+            def _fetch(self, target):
+                self.calls += 1
+                return _res_state(self.answers.pop(0)) if self.answers else _res_state("ready")
+        return R()
+
+
+def test_one_absent_answer_is_asked_again_and_the_ready_one_wins():
+    r = _ScriptedResolver(["absent", "ready"])
+    assert r.resolve("worker1").state == "ready"
+    assert r.calls == 2
+
+
+def test_a_confirmed_not_ready_answer_is_kept_only_briefly(monkeypatch):
+    import saint.johnny as j
+    monkeypatch.setattr(j, "_NOT_READY_TTL_S", 0.05)
+    r = _ScriptedResolver(["absent", "absent"])
+    assert r.resolve("worker1").state == "absent"       # both asks said absent: believed
+    assert r._fresh(r.cache["worker1"])
+    import time as _t
+    _t.sleep(0.1)
+    assert not r._fresh(r.cache["worker1"])             # ...but stale long before the 30 s TTL

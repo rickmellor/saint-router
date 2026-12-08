@@ -45,7 +45,9 @@ def _johnny_inventory() -> tuple[dict, str | None, set]:
     profile = None
     all_gpus: set = set()
     try:
-        p = _sp.run(["johnny", "status", "--json"], capture_output=True, text=True, timeout=5)
+        from saint.johnny import JOHNNY_CLI_LOCK
+        with JOHNNY_CLI_LOCK:                 # johnny must not run concurrently with itself
+            p = _sp.run(["johnny", "status", "--json"], capture_output=True, text=True, timeout=5)
         if p.returncode == 0:
             jd = _json.loads(p.stdout)
             profile = jd.get("profile")

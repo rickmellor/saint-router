@@ -49,6 +49,17 @@ class JohnnyResolver(Protocol):
     def ensure_load(self, target: str) -> None: ...
 
 
+# johnny is not safe to run concurrently with itself: under parallel invocations it can fail to
+# list the running seats and answer "absent" for a seat that is up (seen 2026-12-07/08, right
+# after resolve moved off the event loop, which had serialized every call until then). So every
+# johnny CLI call SAINT makes goes through this one lock.
+JOHNNY_CLI_LOCK = threading.Lock()
+
+# A not-ready answer is kept only this long: a seat that finishes loading is noticed quickly, and
+# a wrong "absent" heals in seconds instead of a full TTL.
+_NOT_READY_TTL_S = 2.0
+
+
 class _CachingResolver:
     """Stale-while-revalidate caching shared by both transports.
 
@@ -70,11 +81,26 @@ class _CachingResolver:
     def _fetch(self, target: str) -> Resolution | None:
         raise NotImplementedError
 
+    def _fetch_confirmed(self, target: str) -> Resolution | None:
+        """_fetch, but a not-ready answer is asked for a second time before it is believed:
+        one bad johnny answer must not take a healthy seat out of routing."""
+        res = self._fetch(target)
+        if res is not None and res.state != "ready":
+            time.sleep(0.3)
+            again = self._fetch(target)
+            if again is not None:
+                res = again
+        return res
+
+    def _fresh(self, entry: tuple[float, Resolution]) -> bool:
+        ttl = self.ttl if entry[1].state == "ready" else min(self.ttl, _NOT_READY_TTL_S)
+        return (time.monotonic() - entry[0]) <= ttl
+
     def resolve(self, target: str) -> Resolution | None:
         with self._lock:
             entry = self.cache.get(target)
             if entry is not None:
-                if (time.monotonic() - entry[0]) <= self.ttl:
+                if self._fresh(entry):
                     return entry[1]                   # fresh
                 if target not in self._inflight:      # stale: hand back the old value at once and
                     self._inflight.add(target)        # revalidate in the background, once per target
@@ -82,7 +108,7 @@ class _CachingResolver:
                 return entry[1]
         # Cold: the caller needs an answer now, so this one fetch stays inline (off the event loop
         # already, because every async caller goes through asyncio.to_thread).
-        res = self._fetch(target)
+        res = self._fetch_confirmed(target)
         if res is not None:
             with self._lock:
                 self.cache[target] = (time.monotonic(), res)
@@ -90,7 +116,7 @@ class _CachingResolver:
 
     def _refresh(self, target: str) -> None:
         try:
-            res = self._fetch(target)
+            res = self._fetch_confirmed(target)
         except Exception:                         # _fetch swallows already; belt and braces for a thread
             res = None
         with self._lock:
@@ -110,7 +136,8 @@ class CliResolver(_CachingResolver):
 
     def _fetch(self, target: str) -> Resolution | None:
         try:
-            p = subprocess.run([self.cli, "resolve", target, "--json"], capture_output=True, text=True, timeout=5)
+            with JOHNNY_CLI_LOCK:
+                p = subprocess.run([self.cli, "resolve", target, "--json"], capture_output=True, text=True, timeout=5)
             if p.returncode != 0 or not p.stdout.strip():
                 return None
             return _parse(json.loads(p.stdout))
