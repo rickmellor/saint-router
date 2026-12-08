@@ -60,6 +60,21 @@ JOHNNY_CLI_LOCK = threading.Lock()
 _NOT_READY_TTL_S = 2.0
 
 
+def _seat_alive(endpoint: str | None, timeout: float = 1.0) -> bool:
+    """Does the seat itself answer GET /health with 200? `endpoint` is its OpenAI base url
+    (http://host:port/v1); vLLM and llama.cpp both serve /health at the server root."""
+    if not endpoint:
+        return False
+    base = endpoint.replace("0.0.0.0", "127.0.0.1").rstrip("/")
+    if base.endswith("/v1"):
+        base = base[:-3]
+    try:
+        with urllib.request.urlopen(base + "/health", timeout=timeout) as r:  # noqa: S310
+            return r.status == 200
+    except Exception:
+        return False
+
+
 class _CachingResolver:
     """Stale-while-revalidate caching shared by both transports.
 
@@ -120,9 +135,22 @@ class _CachingResolver:
         except Exception:                         # _fetch swallows already; belt and braces for a thread
             res = None
         with self._lock:
+            old = self.cache.get(target)
+        # johnny says the seat is gone (or said nothing), but we were routing to it a moment ago:
+        # ask the SEAT. johnny answers "absent" in bursts for seats that are serving (its seat listing
+        # fails under host load, 2026-12-08); the seat's own /health is the ground truth. A seat that
+        # still answers keeps its last ready resolution, re-stamped so johnny is asked again in
+        # _NOT_READY_TTL_S rather than a full TTL.
+        kept = False
+        if (res is None or res.state != "ready") and old is not None and old[1].state == "ready" \
+                and _seat_alive(old[1].endpoint):
+            res, kept = old[1], True
+        with self._lock:
             self._inflight.discard(target)
             if res is None:
                 self.cache.pop(target, None)   # failed: drop it, so the next call reports the failure
+            elif kept:
+                self.cache[target] = (time.monotonic() - max(0.0, self.ttl - _NOT_READY_TTL_S), res)
             else:
                 self.cache[target] = (time.monotonic(), res)
 

@@ -15,6 +15,13 @@ from saint.config import load_config
 from saint.johnny import Resolution
 from saint.storage import SCHEMA_VERSION, _load_migration, open_db, schema_version
 
+
+@pytest.fixture(autouse=True)
+def _no_real_seat_probe(monkeypatch):
+    """The resolver asks a seat's own /health before it believes johnny's "absent". Tests must never
+    reach a real seat for that (this machine has one on :8002): silent unless a test says otherwise."""
+    monkeypatch.setattr(J, "_seat_alive", lambda ep, timeout=1.0: False)
+
 _CELLS = "\n".join(f'"{d},{c}" = "cloud-small"' for d in ("code", "general") for c in ("trivial", "medium", "hard"))
 
 
@@ -394,3 +401,30 @@ def test_a_confirmed_not_ready_answer_is_kept_only_briefly(monkeypatch):
     import time as _t
     _t.sleep(0.1)
     assert not r._fresh(r.cache["worker1"])             # ...but stale long before the 30 s TTL
+
+
+def test_a_refresh_that_says_absent_keeps_a_seat_that_still_answers(monkeypatch):
+    import time as _t
+    import saint.johnny as j
+    monkeypatch.setattr(j, "_seat_alive", lambda ep, timeout=1.0: True)
+    r = _ScriptedResolver(["ready", "absent", "absent"], ttl=0.0)
+    assert r.resolve("worker1").state == "ready"         # cold
+    assert r.resolve("worker1").state == "ready"         # stale -> background refresh says absent twice
+    deadline = _t.time() + 5
+    while "worker1" in r._inflight or r.calls < 3:
+        assert _t.time() < deadline, "refresh never finished"
+        _t.sleep(0.02)
+    assert r.cache["worker1"][1].state == "ready"        # the seat answered /health: still ready
+
+
+def test_a_refresh_that_says_absent_is_believed_when_the_seat_is_silent(monkeypatch):
+    import time as _t
+    import saint.johnny as j
+    monkeypatch.setattr(j, "_seat_alive", lambda ep, timeout=1.0: False)
+    r = _ScriptedResolver(["ready", "absent", "absent"], ttl=0.0)
+    r.resolve("worker1"); r.resolve("worker1")
+    deadline = _t.time() + 5
+    while "worker1" in r._inflight or r.calls < 3:
+        assert _t.time() < deadline, "refresh never finished"
+        _t.sleep(0.02)
+    assert r.cache["worker1"][1].state == "absent"
