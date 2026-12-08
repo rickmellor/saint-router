@@ -489,6 +489,7 @@ def build_app(cfg: Config, *, db_path: Path) -> FastAPI:
     app.state.bedrock_state = BedrockRuntime()
     app.state.johnny_inv = None            # cached (time.monotonic(), (inv, profile, all_gpus)) for /status
     app.state.johnny_inv_lock = asyncio.Lock()   # makes concurrent /status callers share ONE subprocess run
+    app.state.johnny_inv_task = None       # the in-flight background refresh (held so it is not collected)
     if cfg.has_bedrock:
         from saint.bedrock_auth import apply_bedrock_auth_patch
         apply_bedrock_auth_patch()
@@ -688,13 +689,20 @@ def build_app(cfg: Config, *, db_path: Path) -> FastAPI:
         # because the johnny CLI shell-out takes ~1 s; off the event loop via to_thread so /health
         # and everything else keep serving while it runs. The lock makes simultaneous callers share
         # one shell-out rather than each spawning their own.
-        cached = app.state.johnny_inv
-        if cached is None or (time.monotonic() - cached[0]) >= _JOHNNY_INV_TTL_S:
+        async def _refresh_inv():
             async with app.state.johnny_inv_lock:
-                cached = app.state.johnny_inv      # re-check: another caller may have just refreshed
-                if cached is None or (time.monotonic() - cached[0]) >= _JOHNNY_INV_TTL_S:
-                    cached = (time.monotonic(), await asyncio.to_thread(_johnny_inventory))
-                    app.state.johnny_inv = cached
+                c = app.state.johnny_inv           # re-check: another caller may have just refreshed
+                if c is None or (time.monotonic() - c[0]) >= _JOHNNY_INV_TTL_S:
+                    c = (time.monotonic(), await asyncio.to_thread(_johnny_inventory))
+                    app.state.johnny_inv = c
+                return c
+
+        cached = app.state.johnny_inv
+        if cached is None:
+            cached = await _refresh_inv()          # cold (once per process): wait for the first inventory
+        elif (time.monotonic() - cached[0]) >= _JOHNNY_INV_TTL_S and not app.state.johnny_inv_lock.locked():
+            # stale: answer with what we have and refresh in the background, one refresh at a time
+            app.state.johnny_inv_task = asyncio.create_task(_refresh_inv())
         inv, profile, all_gpus = cached[1]
 
         # Electricity pricing for local seats: seat_watts × $/kWh ÷ (tok/s × 3.6) = $/Mtok.
