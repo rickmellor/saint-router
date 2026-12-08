@@ -3,10 +3,13 @@
 from __future__ import annotations
 
 import sqlite3
+import threading
+import time
 from pathlib import Path
 
 import pytest
 
+from saint import johnny as J
 from saint.binding import resolve_for_dispatch
 from saint.config import load_config
 from saint.johnny import Resolution
@@ -223,3 +226,130 @@ def test_without_local_only_the_while_loading_escape_is_unchanged(tmp_path: Path
     cfg = load_config(_write_config(tmp_path))
     eff = resolve_for_dispatch(cfg, "local-coder", _Stub(Resolution("coder@boxA", None, None, "absent", 40, None)))
     assert eff.backend.name == "cloud-small" and eff.state_at_dispatch == "while_loading"
+
+
+# --- resolve caching: stale-while-revalidate, so a TTL lapse never blocks the event loop ---
+
+def _res(seat: str) -> Resolution:
+    return Resolution(seat, "http://127.0.0.1:8002/v1", "qwen3-coder", "ready", None, 0)
+
+
+class _Gate:
+    """A hold on _fetch: the fetch waits here until `release()` (with a deadline, so a test that
+    forgets to release fails instead of hanging). Set at construction = never blocks."""
+
+    def __init__(self, open_at_start: bool = False):
+        self._ev = threading.Event()
+        self.entered = threading.Event()
+        if open_at_start:
+            self._ev.set()
+
+    def wait(self) -> None:
+        self.entered.set()
+        assert self._ev.wait(timeout=5), "_fetch blocked forever; the test never released it"
+
+    def release(self) -> None:
+        self._ev.set()
+
+
+class _FakeResolver(J._CachingResolver):
+    """_fetch with a counter and a per-call gate, so a test can hold a refresh mid-flight."""
+
+    def __init__(self, ttl: float, results: list[Resolution | None] | None = None):
+        super().__init__(ttl)
+        self.results = results if results is not None else [_res("a"), _res("b")]
+        self.calls = 0
+        self.gate: _Gate | None = None       # set before the call that should block
+
+    def _fetch(self, target: str) -> Resolution | None:
+        i = self.calls
+        self.calls += 1
+        g = self.gate
+        if g is not None:
+            self.gate = None                 # a hold is for one call only
+            g.wait()
+        return self.results[min(i, len(self.results) - 1)]
+
+
+def _await(predicate, what: str, deadline: float = 5.0):
+    """Poll until predicate() is true; fail loudly instead of hanging."""
+    end = time.monotonic() + deadline
+    while time.monotonic() < end:
+        if predicate():
+            return
+        time.sleep(0.01)
+    raise AssertionError(f"timed out after {deadline}s waiting for {what}")
+
+
+def test_fresh_entry_does_not_fetch():
+    r = _FakeResolver(ttl=30.0)
+    assert r.resolve("coder").seat == "a"
+    assert r.calls == 1
+    assert r.resolve("coder").seat == "a"
+    assert r.calls == 1                       # still inside the TTL: no shell-out
+
+
+def _warm(r: _FakeResolver, target: str = "coder") -> None:
+    """One cold fetch, inline, so the entry exists and is already stale (these resolvers use ttl=0)."""
+    assert r.resolve(target) is not None
+
+
+def test_stale_returns_immediately_then_refreshes():
+    r = _FakeResolver(ttl=0.0, results=[_res("old"), _res("new")])
+    _warm(r)
+    assert r.calls == 1
+
+    g = _Gate()
+    r.gate = g                                # hold the background refresh mid-flight
+    t0 = time.monotonic()
+    assert r.resolve("coder").seat == "old"   # stale: the old value, at once
+    assert time.monotonic() - t0 < 0.2, "a stale resolve blocked the caller"
+    assert g.entered.wait(timeout=5)          # the refresh really is running
+    assert r.calls == 2 and r._inflight       # …on another thread, not on the caller's
+
+    g.release()
+    _await(lambda: not r._inflight, "the background refresh to finish")
+    assert r.resolve("coder").seat == "new"   # the refreshed value is what callers see now
+
+
+def test_two_stale_calls_start_only_one_fetch():
+    r = _FakeResolver(ttl=0.0, results=[_res("old"), _res("new")])
+    _warm(r)
+
+    g = _Gate()
+    r.gate = g
+    assert r.resolve("coder").seat == "old"
+    assert g.entered.wait(timeout=5)
+    assert r.resolve("coder").seat == "old"   # a refresh is already in flight for this target
+    assert r.resolve("coder").seat == "old"
+    assert r.calls == 2                       # one cold + one refresh, never two
+    g.release()
+    _await(lambda: not r._inflight, "the refresh to drain")
+
+
+def test_failed_refresh_drops_the_entry():
+    r = _FakeResolver(ttl=0.0, results=[_res("old"), None])
+    _warm(r)
+
+    g = _Gate()
+    r.gate = g
+    assert r.resolve("coder").seat == "old"
+    assert g.entered.wait(timeout=5)
+    g.release()
+    _await(lambda: not r._inflight, "the failed refresh to finish")
+    assert r.resolve("coder") is None         # entry dropped -> cold path reports the failure
+
+
+def test_cold_call_fetches_synchronously():
+    r = _FakeResolver(ttl=30.0)
+    res = r.resolve("coder")
+    assert res is not None and res.seat == "a"
+    assert r.calls == 1                       # no thread, no second call: answered inline
+
+
+def test_cold_failure_returns_none_and_caches_nothing():
+    r = _FakeResolver(ttl=30.0, results=[None])
+    assert r.resolve("coder") is None
+    assert r.calls == 1
+    assert r.resolve("coder") is None
+    assert r.calls == 2                       # a failure is not cached; the next call retries

@@ -13,6 +13,7 @@ import json
 import os
 import subprocess
 import sys
+import threading
 import time
 import urllib.request
 from dataclasses import dataclass
@@ -48,42 +49,73 @@ class JohnnyResolver(Protocol):
     def ensure_load(self, target: str) -> None: ...
 
 
-class _TTLCache:
+class _CachingResolver:
+    """Stale-while-revalidate caching shared by both transports.
+
+    `resolve` is called from the event loop (routing, /status) and `_fetch` is slow (~1 s per
+    johnny shell-out), so a TTL lapse must never block: the first caller after the TTL gets the
+    STALE value at once and a background daemon thread refreshes that one target. Only a cold
+    miss (no entry at all) fetches inline, which is what a process does once at startup.
+    """
+
     def __init__(self, ttl: float):
         self.ttl = ttl
-        self._d: dict[str, tuple[float, Resolution]] = {}
+        # `cache` stays the public attribute it always was (target -> (monotonic ts, Resolution)):
+        # readers want the last-known resolution without triggering a shell-out. Same lock as
+        # `_inflight`; entries are only added on a successful fetch and dropped on a failed refresh.
+        self.cache: dict[str, tuple[float, Resolution]] = {}
+        self._inflight: set[str] = set()
+        self._lock = threading.Lock()
 
-    def get(self, key: str) -> Resolution | None:
-        v = self._d.get(key)
-        if not v:
-            return None
-        ts, val = v
-        return val if (time.monotonic() - ts) <= self.ttl else None
+    def _fetch(self, target: str) -> Resolution | None:
+        raise NotImplementedError
 
-    def put(self, key: str, val: Resolution) -> None:
-        self._d[key] = (time.monotonic(), val)
+    def resolve(self, target: str) -> Resolution | None:
+        with self._lock:
+            entry = self.cache.get(target)
+            if entry is not None:
+                if (time.monotonic() - entry[0]) <= self.ttl:
+                    return entry[1]                   # fresh
+                if target not in self._inflight:      # stale: hand back the old value at once and
+                    self._inflight.add(target)        # revalidate in the background, once per target
+                    threading.Thread(target=self._refresh, args=(target,), daemon=True).start()
+                return entry[1]
+        # Cold: the caller needs an answer now, so this one fetch stays inline (off the event loop
+        # already, because every async caller goes through asyncio.to_thread).
+        res = self._fetch(target)
+        if res is not None:
+            with self._lock:
+                self.cache[target] = (time.monotonic(), res)
+        return res
+
+    def _refresh(self, target: str) -> None:
+        try:
+            res = self._fetch(target)
+        except Exception:                         # _fetch swallows already; belt and braces for a thread
+            res = None
+        with self._lock:
+            self._inflight.discard(target)
+            if res is None:
+                self.cache.pop(target, None)   # failed: drop it, so the next call reports the failure
+            else:
+                self.cache[target] = (time.monotonic(), res)
 
 
-class CliResolver:
+class CliResolver(_CachingResolver):
     """v0 transport: shell out to the `johnny` CLI."""
 
     def __init__(self, cli_path: str = "johnny", ttl: float = 1.0):
+        super().__init__(ttl)
         self.cli = cli_path
-        self.cache = _TTLCache(ttl)
 
-    def resolve(self, target: str) -> Resolution | None:
-        cached = self.cache.get(target)
-        if cached is not None:
-            return cached
+    def _fetch(self, target: str) -> Resolution | None:
         try:
             p = subprocess.run([self.cli, "resolve", target, "--json"], capture_output=True, text=True, timeout=5)
             if p.returncode != 0 or not p.stdout.strip():
                 return None
-            res = _parse(json.loads(p.stdout))
+            return _parse(json.loads(p.stdout))
         except Exception:
             return None
-        self.cache.put(target, res)
-        return res
 
     def ensure_load(self, target: str) -> None:
         try:
@@ -92,24 +124,19 @@ class CliResolver:
             pass
 
 
-class HttpResolver:
+class HttpResolver(_CachingResolver):
     """v1 transport: johnnyd HTTP."""
 
     def __init__(self, base_url: str, ttl: float = 1.0):
+        super().__init__(ttl)
         self.base = base_url.rstrip("/")
-        self.cache = _TTLCache(ttl)
 
-    def resolve(self, target: str) -> Resolution | None:
-        cached = self.cache.get(target)
-        if cached is not None:
-            return cached
+    def _fetch(self, target: str) -> Resolution | None:
         try:
             with urllib.request.urlopen(f"{self.base}/resolve?target={quote(target)}", timeout=5) as r:  # noqa: S310
-                res = _parse(json.loads(r.read()))
+                return _parse(json.loads(r.read()))
         except Exception:
             return None
-        self.cache.put(target, res)
-        return res
 
     def ensure_load(self, target: str) -> None:
         try:

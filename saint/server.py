@@ -723,6 +723,21 @@ def build_app(cfg: Config, *, db_path: Path) -> FastAPI:
             pass
 
         resolver = app.state.resolver
+        # Resolve every johnny target and read every seat's max_model_len OFF the event loop,
+        # concurrently: the CLI transport is ~1 s per shell-out and /status is called while real
+        # traffic is routing (a cold resolve here would otherwise stall /health and completions).
+        seats = [b for b in cfg.backends.values() if b.johnny_bound and not b.is_pool
+                 and b.name not in ("local-embed", "local-classifier")]
+        targets = sorted({b.johnny_target for b in seats})
+        resolved = dict(zip(targets, await asyncio.gather(
+            *(asyncio.to_thread(resolver.resolve, t) for t in targets)))) if resolver else {}
+        eps = sorted({(resolved.get(b.johnny_target).endpoint if resolved.get(b.johnny_target) else None)
+                      or b.base_url for b in seats})
+        # None in `eps` (a seat with no endpoint at all) is fine: it is one extra thread doing
+        # what _seat_maxlen(None) would do instantly, and the loop's lookup misses -> None, the same.
+        maxlens = dict(zip(eps, await asyncio.gather(
+            *(asyncio.to_thread(_seat_maxlen, ep) for ep in eps)))) if eps else {}
+
         choices: list[dict[str, Any]] = [
             {"id": "saint-auto", "kind": "router", "label": "auto", "aliases": [],
              "state": "ready", "context": None, "price_in": None, "price_out": None, "rank": 0},
@@ -740,10 +755,10 @@ def build_app(cfg: Config, *, db_path: Path) -> FastAPI:
                 choices.append(e)
                 continue
             if b.johnny_bound:
-                res = resolver.resolve(b.johnny_target) if resolver else None
+                res = resolved.get(b.johnny_target) if resolver else None
                 model = res.model if (res and res.model) else b.model
                 ep = res.endpoint if res else b.base_url
-                ctx = _seat_maxlen(ep)                    # actual served window (max_model_len)
+                ctx = maxlens.get(ep)                     # actual served window (max_model_len)
                 if ctx is None:                           # fallback: johnny native, then static
                     ctx = inv.get(model, {}).get("context") if model else b.context
                 n_gpus = len(inv.get(model, {}).get("gpus") or [])
