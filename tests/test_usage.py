@@ -805,6 +805,7 @@ def test_usage_route_unavailable_on_db_error(tmp_path, monkeypatch):
             raise sqlite3.OperationalError("database is locked")
 
     monkeypatch.setattr(app.state, "db", Boom())
+    monkeypatch.setattr(app.state, "read_db", Boom())   # the report reads through its own connection
     resp = client.get("/usage/v1")
     assert resp.status_code == 503 and resp.json()["code"] == "UNAVAILABLE"
 
@@ -905,3 +906,53 @@ def test_usage_since_rejects_junk():
     from saint.config import ConfigError, _usage_since
     with pytest.raises(ConfigError):
         _usage_since("last tuesday")
+
+
+# --- 2026-12-15: the report scans stay off the event loop and the decode-rate scan is cached ---
+
+def test_local_decode_rates_is_cached_per_connection_and_rescans_on_demand(tmp_path):
+    from saint import savings
+    from saint.storage import open_db
+    conn = open_db(tmp_path / "log.sqlite")
+
+    class Counting:
+        def __init__(self, inner):
+            self.inner, self.scans = inner, 0
+
+        def execute(self, sql, *a):
+            if "tokens_out>=128" in sql:
+                self.scans += 1
+            return self.inner.execute(sql, *a)
+
+    c = Counting(conn)
+    first = savings.local_decode_rates(c)
+    assert savings.local_decode_rates(c) == first
+    assert savings.local_decode_rates(c) == first
+    assert c.scans == 1, "three calls inside the TTL are one scan of the log"
+    savings.local_decode_rates(c, max_age_s=0)
+    assert c.scans == 2, "max_age_s=0 always scans"
+    other = Counting(conn)
+    savings.local_decode_rates(other)
+    assert other.scans == 1, "another connection has its own entry"
+
+
+def test_usage_v1_runs_its_query_off_the_event_loop(tmp_path, monkeypatch):
+    import asyncio
+    from saint import usage
+    app, client = _app(tmp_path)
+    seen = {}
+    real = usage.query
+
+    def spy(conn, cfg, params):
+        try:
+            asyncio.get_running_loop()
+            seen["on_loop"] = True
+        except RuntimeError:
+            seen["on_loop"] = False
+        seen["own_reader"] = conn is not app.state.db
+        return real(conn, cfg, params)
+
+    monkeypatch.setattr(usage, "query", spy)
+    assert client.get("/usage/v1").status_code == 200
+    assert seen["on_loop"] is False, "the aggregation must not run on the event loop"
+    assert seen["own_reader"] is True, "a file-backed log is read through its own connection"

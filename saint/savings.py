@@ -11,6 +11,8 @@ running server required.
 """
 from __future__ import annotations
 
+import threading
+import time
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 
@@ -35,26 +37,43 @@ def since_for(period: str) -> str:
     return (datetime.now(UTC) - delta).isoformat()
 
 
-def local_decode_rates(conn) -> dict[str, float]:
+# A full scan of every local row (1 s+ on a 680 MB log). It ran on every /status and /usage/v1 call, on the event
+# loop: with the ctxswitch board refreshing a few dozen usage windows a minute that was a whole core, and every
+# request queued behind it (2026-12-15). A p75 over the whole log does not move in minutes, so it is computed at most
+# once per DECODE_RATES_TTL_S per connection, and one scan at a time.
+DECODE_RATES_TTL_S = 300.0
+_rates_lock = threading.Lock()
+_rates_cache: dict[int, tuple[float, dict[str, float]]] = {}
+
+
+def local_decode_rates(conn, max_age_s: float | None = None) -> dict[str, float]:
     """Measured p75 decode tok/s per local backend, over substantial responses
-    (tokens_out>=128 amortizes TTFT). Mirrors server.py's /status computation so the
-    report and the live seat list agree. Backends with <5 samples are omitted (no rate
-    -> shown as un-costed rather than a fabricated number)."""
-    by_bk: dict[str, list[float]] = {}
-    try:
-        for bk, tok, lat in conn.execute(
-            "SELECT backend_chosen, tokens_out, backend_latency_ms FROM requests "
-            "WHERE backend_chosen LIKE 'local%' AND tokens_out>=128 AND backend_latency_ms>0"
-        ):
-            by_bk.setdefault(bk, []).append(tok / (lat / 1000.0))
-    except Exception:
-        return {}
-    out: dict[str, float] = {}
-    for bk, rates in by_bk.items():
-        if len(rates) >= 5:
-            rates.sort()
-            out[bk] = rates[min(len(rates) - 1, int(len(rates) * 0.75))]
-    return out
+    (tokens_out>=128 amortizes TTFT). /status and the reports share this so they agree.
+    Backends with <5 samples are omitted (no rate -> shown as un-costed rather than a
+    fabricated number). Cached per connection for `max_age_s` (default DECODE_RATES_TTL_S;
+    0 = always scan); a failed scan is not cached."""
+    ttl = DECODE_RATES_TTL_S if max_age_s is None else max_age_s
+    key = id(conn)
+    with _rates_lock:
+        hit = _rates_cache.get(key)
+        if hit is not None and ttl > 0 and (time.monotonic() - hit[0]) <= ttl:
+            return dict(hit[1])
+        by_bk: dict[str, list[float]] = {}
+        try:
+            for bk, tok, lat in conn.execute(
+                "SELECT backend_chosen, tokens_out, backend_latency_ms FROM requests "
+                "WHERE backend_chosen LIKE 'local%' AND tokens_out>=128 AND backend_latency_ms>0"
+            ):
+                by_bk.setdefault(bk, []).append(tok / (lat / 1000.0))
+        except Exception:
+            return {}
+        out: dict[str, float] = {}
+        for bk, rates in by_bk.items():
+            if len(rates) >= 5:
+                rates.sort()
+                out[bk] = rates[min(len(rates) - 1, int(len(rates) * 0.75))]
+        _rates_cache[key] = (time.monotonic(), out)
+        return dict(out)
 
 
 @dataclass

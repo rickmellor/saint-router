@@ -478,6 +478,25 @@ def build_app(cfg: Config, *, db_path: Path) -> FastAPI:
     app = FastAPI(title="saint", version="0.1.0")
     app.state.cfg = cfg
     app.state.db = open_db(db_path)
+    # The report endpoints read the log from worker threads. They get a connection of their own (WAL: a reader
+    # never blocks the writer on the event loop) and run one at a time, so a burst of report calls costs one
+    # thread, not one per call. An in-memory log (tests) has no second connection to open: it shares the writer.
+    import sqlite3 as _sqlite3
+    import threading as _threading
+    try:
+        _is_file = str(db_path) not in ("", ":memory:") and os.path.exists(str(db_path))
+        app.state.read_db = (_sqlite3.connect(str(db_path), isolation_level=None, check_same_thread=False)
+                             if _is_file else app.state.db)
+    except Exception:
+        app.state.read_db = app.state.db
+    _report_lock = _threading.Lock()
+
+    def _usage_query_serial(params: dict) -> tuple[int, dict]:
+        with _report_lock:
+            return _usage.query(app.state.read_db, cfg, params)
+
+    def _decode_rates_serial() -> dict:
+        return _savings.local_decode_rates(app.state.read_db)
     app.state.resolver = build_resolver(cfg.johnny)  # None unless any backend is johnny-bound
     app.state.route_caches = RouteCaches(
         turns=(TTLCache(cfg.cache.turn_ttl_s, cfg.cache.turn_max_entries)
@@ -679,7 +698,9 @@ def build_app(cfg: Config, *, db_path: Path) -> FastAPI:
         params: dict[str, str] = {}
         for key, value in request.query_params.multi_items():
             params.setdefault(key, value)
-        status, body = _usage.query(app.state.db, cfg, params)
+        # Off the event loop, one at a time: the aggregation is seconds of Python over the request log, and on
+        # the loop it stalled every stream and /status behind it (2026-12-15).
+        status, body = await asyncio.to_thread(_usage_query_serial, params)
         return JSONResponse(status_code=status, content=body)
 
     @app.get("/status")
@@ -718,19 +739,7 @@ def build_app(cfg: Config, *, db_path: Path) -> FastAPI:
         # SUBSTANTIAL responses (tokens_out>=128 amortizes TTFT; p75 trims queue-slowed
         # outliers) — reflects the decode rate you actually see, not a mean dragged down by
         # short replies. Needs >=5 samples, else the seat shows FREE without a cost.
-        measured: dict[str, float] = {}
-        try:
-            by_bk: dict[str, list] = {}
-            for bk, tok, lat in app.state.db.execute(
-                "SELECT backend_chosen, tokens_out, backend_latency_ms FROM requests "
-                "WHERE backend_chosen LIKE 'local%' AND tokens_out>=128 AND backend_latency_ms>0"):
-                by_bk.setdefault(bk, []).append(tok / (lat / 1000.0))
-            for bk, rates in by_bk.items():
-                if len(rates) >= 5:
-                    rates.sort()
-                    measured[bk] = rates[min(len(rates) - 1, int(len(rates) * 0.75))]
-        except Exception:
-            pass
+        measured: dict[str, float] = await asyncio.to_thread(_decode_rates_serial)
 
         resolver = app.state.resolver
         # Resolve every johnny target and read every seat's max_model_len OFF the event loop,
