@@ -7,6 +7,7 @@ import sys
 import time
 import uuid
 from pathlib import Path
+from urllib.parse import urlsplit
 from typing import Any
 
 from fastapi import FastAPI, HTTPException, Request
@@ -423,6 +424,22 @@ def _seat_maxlen(endpoint: str | None) -> int | None:
         return None
 
 
+def _seat_up(endpoint: str | None) -> bool:
+    """Whether a seat actually answers: GET <endpoint>/models (same URL rewriting as
+    `_seat_maxlen`) returning HTTP 200. False on any error, or with no endpoint at all.
+    A static backend with no johnny binding has nothing else to say whether its server is
+    running — without this /status calls a stopped seat "ready" (2026-12-16)."""
+    if not endpoint:
+        return False
+    import urllib.request as _url
+    probe = endpoint.replace("0.0.0.0", "127.0.0.1").rstrip("/")
+    try:
+        with _url.urlopen(f"{probe}/models", timeout=2) as r:
+            return getattr(r, "status", 200) == 200
+    except Exception:
+        return False
+
+
 def _seat_health(endpoint: str | None, timeout: float = 2.0) -> dict[str, Any]:
     """Pass-through of a seat's own GET /health. vLLM (and llama.cpp) serve it at the server
     root, not under /v1: 200 + empty body when the engine is up. Returns the seat's status
@@ -756,10 +773,27 @@ def build_app(cfg: Config, *, db_path: Path) -> FastAPI:
         maxlens = dict(zip(eps, await asyncio.gather(
             *(asyncio.to_thread(_seat_maxlen, ep) for ep in eps)))) if eps else {}
 
+        # Static LOCAL seats — no johnny binding, so nothing else reports whether their server is
+        # running. Probe each distinct base_url once, concurrently and off the loop, alongside the
+        # maxlens reads above; cloud/remote backends are never probed (their reachability is not
+        # this endpoint's job, and a probe would make /status as slow as the round trip to them).
+        def _static_local(b) -> bool:
+            if b.johnny_bound or b.is_pool or b.provider == "anthropic":
+                return False
+            host = (urlsplit(b.base_url or "").hostname or "").lower()
+            # 0.0.0.0 binds every interface: the seat is local, and _seat_up rewrites it to 127.0.0.1.
+            return host in ("localhost", "127.0.0.1", "0.0.0.0") or host.startswith("192.168.")
+
+        static_eps = sorted({b.base_url for b in cfg.backends.values()
+                             if _static_local(b) and b.base_url})
+        ups = dict(zip(static_eps, await asyncio.gather(
+            *(asyncio.to_thread(_seat_up, ep) for ep in static_eps)))) if static_eps else {}
+
         choices: list[dict[str, Any]] = [
             {"id": "saint-auto", "kind": "router", "label": "auto", "aliases": [],
              "state": "ready", "context": None, "price_in": None, "price_out": None, "rank": 0},
         ]
+        by_id: dict[str, dict[str, Any]] = {}
         for name, b in cfg.backends.items():
             if name in ("local-embed", "local-classifier"):
                 continue                              # infra seats, not chat choices
@@ -771,7 +805,8 @@ def build_app(cfg: Config, *, db_path: Path) -> FastAPI:
                 # which /status already reports for them individually.
                 e.update(kind="pool", members=list(b.pool), state="ready", rank=1)
                 choices.append(e)
-                continue
+                by_id[e["id"]] = e
+                continue            # state settled from the member entries after the loop
             if b.johnny_bound:
                 res = resolved.get(b.johnny_target) if resolver else None
                 model = res.model if (res and res.model) else b.model
@@ -789,12 +824,26 @@ def build_app(cfg: Config, *, db_path: Path) -> FastAPI:
                          eta_s=(res.eta_s if res else None), context=ctx,
                          gpus=n_gpus, tok_s=(round(tok_s, 1) if tok_s else None),
                          price_in=0.0, price_out=0.0, elec_per_mtok=elec, rank=1)
+            elif _static_local(b):
+                # A static local seat: its /v1/models answer IS its state.
+                e.update(kind="local", model=b.model, state=("ready" if ups.get(b.base_url) else "down"),
+                         context=b.context, price_in=b.price_in, price_out=b.price_out,
+                         rank=100 + (b.price_in or 0.0))
             else:
                 e.update(kind=("cloud" if b.provider == "anthropic" else "backend"),
                          model=b.model, state="ready", context=b.context,
                          price_in=b.price_in, price_out=b.price_out,
                          rank=100 + (b.price_in or 0.0))   # cost-ascending for hotkeys
             choices.append(e)
+            by_id[e["id"]] = e
+
+        # A pool is ready when ANY member is: it walks its members, so one that answers is enough.
+        # Read off the member entries (which may be johnny-bound or static) so no extra probes.
+        for name, b in cfg.backends.items():
+            if b.is_pool and name not in ("local-embed", "local-classifier"):
+                by_id[f"saint-{name}"]["state"] = (
+                    "ready" if any(by_id.get(f"saint-{m}", {}).get("state") == "ready"
+                                   for m in b.pool) else "down")
         try:
             tw_stats = app.state.toolwatch.stats()
         except Exception:

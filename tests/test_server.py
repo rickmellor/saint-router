@@ -1,13 +1,55 @@
 import asyncio
 import json
+import socket
+import threading
 import time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from unittest.mock import AsyncMock, patch
 
 import pytest
 from fastapi.testclient import TestClient
 
+from saint.config import BackendConfig
 from saint.server import build_app
 from tests.test_router import _cfg
+
+
+class _ModelsServer(ThreadingHTTPServer):
+    """A stand-in vLLM seat: answers GET /v1/models with 200 + an OpenAI model list, and counts
+    the probes so a test can see exactly which endpoints /status reached for. Loopback only,
+    daemon threads, closed in the test's finally block."""
+
+    def __init__(self):
+        super().__init__(("127.0.0.1", 0), self._Handler)
+        self.port = self.server_address[1]
+        self.url = f"http://localhost:{self.port}/v1"
+        self.probed: list[str] = []
+        self._thread = threading.Thread(target=self.serve_forever, daemon=True)
+        self._thread.start()
+
+    class _Handler(BaseHTTPRequestHandler):
+        def do_GET(self):                      # noqa: N802 (http.server's name)
+            self.server.probed.append(self.path)
+            body = b'{"data":[{"id":"lite2","object":"model","max_model_len":131072}]}'
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, *a):             # keep pytest output quiet
+            pass
+
+    def probe(self, endpoint):
+        """Real probe: fetch endpoint/models and report whether it answered 200 (so a patched
+        _seat_up still behaves like the real one, including for a closed port)."""
+        import urllib.request
+        try:
+            with urllib.request.urlopen(f"{(endpoint or '').replace('0.0.0.0', '127.0.0.1').rstrip('/')}/models",
+                                        timeout=2) as r:
+                return getattr(r, "status", 200) == 200
+        except Exception:
+            return False
 
 
 def test_v1_models_lists_virtual_and_backends(tmp_path):
@@ -609,3 +651,102 @@ def test_status_response_shape_is_unchanged(tmp_path):
     assert "saint-auto" in ids and "saint-cloud-large" in ids
     cloud = next(c for c in body["choices"] if c["id"] == "saint-cloud-large")
     assert cloud["kind"] == "cloud" and cloud["rank"] >= 100
+
+
+def _static_cfg():
+    """_cfg() plus two static LOCAL seats with no johnny binding: local-lite2 answers /v1/models
+    on a real loopback HTTP server, local-dead2 points at a port nothing listens on."""
+    from dataclasses import replace
+    cfg = _cfg()
+    srv = _ModelsServer()
+    port_up = srv.port
+    with socket.socket() as s:                  # a port nothing listens on
+        s.bind(("127.0.0.1", 0))
+        port_down = s.getsockname()[1]
+    cfg.backends["local-lite2"] = BackendConfig(
+        name="local-lite2", provider="openai", model="lite2", api_key_env=None, api_key="x",
+        base_url=f"http://localhost:{port_up}/v1", aliases=(), timeout_s=5)
+    cfg.backends["local-dead2"] = BackendConfig(
+        name="local-dead2", provider="openai", model="dead2", api_key_env=None, api_key="x",
+        base_url=f"http://127.0.0.1:{port_down}/v1", aliases=(), timeout_s=5)
+    cfg.backends["poolup"] = BackendConfig(
+        name="poolup", provider=None, model=None, api_key_env=None, api_key=None, base_url=None,
+        aliases=(), timeout_s=60, pool=("local-lite2", "local-dead2"))
+    cfg.backends["pooldown"] = BackendConfig(
+        name="pooldown", provider=None, model=None, api_key_env=None, api_key=None, base_url=None,
+        aliases=(), timeout_s=60, pool=("local-dead2",))
+    # a REMOTE static openai-provider backend (RFC5737 doc range): kind "backend", never probed.
+    cfg.backends["cloud-remote"] = BackendConfig(
+        name="cloud-remote", provider="openai", model="gpt-x", api_key_env=None, api_key="k",
+        base_url="https://api.deepseek.com/v1", aliases=(), timeout_s=5)
+    cfg.routing.policy["normal"] = {}        # every cell defaults to default_on_failure: never route here
+    return cfg, srv
+
+
+def _status_states(client) -> dict[str, str]:
+    calls: list[float] = []
+    with patch("saint.server._johnny_inventory", _inv_stub(calls=calls)):
+        body = client.get("/status").json()
+    assert body["profile"] == "coder"                 # the inventory stub still ran -> full path
+    return {c["id"]: c["state"] for c in body["choices"]}
+
+
+def test_status_static_local_seat_reports_down_when_stopped(tmp_path):
+    """A static local seat with no johnny binding is ready only if its /v1/models answers 200:
+    local-lite2 (server up) ready, local-dead2 (closed port) down — not the old unconditional
+    "ready" that made a stopped seat look routable."""
+    cfg, srv = _static_cfg()
+    try:
+        app = build_app(cfg, db_path=tmp_path / "log.sqlite")
+        states = _status_states(TestClient(app))
+        assert states["saint-local-lite2"] == "ready" and states["saint-local-dead2"] == "down"
+        assert next(c for c in TestClient(app).get("/status").json()["choices"]
+                    if c["id"] == "saint-local-lite2")["kind"] == "local"
+    finally:
+        srv.shutdown()
+
+
+def test_status_pool_state_is_any_member_ready(tmp_path):
+    """A pool is ready when ANY member entry is ready (it walks its members), down when none is
+    — read off the member entries, so johnny-bound and static members need no extra probe."""
+    cfg, srv = _static_cfg()
+    try:
+        app = build_app(cfg, db_path=tmp_path / "log.sqlite")
+        states = _status_states(TestClient(app))
+        assert states["saint-poolup"] == "ready"      # one member up is enough
+        assert states["saint-pooldown"] == "down"     # its only member is stopped
+    finally:
+        srv.shutdown()
+
+
+def test_status_cloud_backend_stays_ready_and_is_never_probed(tmp_path):
+    """Probing is for local seats only: cloud/remote backends keep state="ready" and must not be
+    reached for (a 2 s probe per cloud backend would stall /status for no reason). A johnny-bound
+    backend is judged by its resolution, not by a probe of its static base_url."""
+    from dataclasses import replace
+    from saint.johnny import Resolution
+    cfg, srv = _static_cfg()
+    cfg.backends["local-coder"] = replace(cfg.backends["local-coder"], johnny_role="coder")
+
+    class FakeResolver:
+        def resolve(self, target):
+            return Resolution(seat="s1", endpoint=f"http://127.0.0.1:{srv.port}/v1", model="glm",
+                              state="loading", eta_s=None, queue_depth=None)
+
+    def _no_cloud_probe(endpoint):
+        assert "deepseek.com" not in (endpoint or ""), f"remote backend probed: {endpoint}"
+        return srv.probe(endpoint)
+
+    try:
+        app = build_app(cfg, db_path=tmp_path / "log.sqlite")
+        app.state.resolver = FakeResolver()
+        with patch("saint.server._seat_up", side_effect=_no_cloud_probe) as probe:
+            states = _status_states(TestClient(app))
+        assert states["saint-cloud-large"] == "ready" and states["saint-cloud-remote"] == "ready"
+        assert states["saint-local-coder"] == "loading"    # johnny's answer, not a probe's
+        probed = {c.args[0] for c in probe.call_args_list}
+        assert cfg.backends["cloud-remote"].base_url not in probed, probed
+        assert len(probed) == 2 and srv.url in probed and cfg.backends["local-dead2"].base_url in probed
+        assert states["saint-local-lite2"] == "ready" and states["saint-local-dead2"] == "down"
+    finally:
+        srv.shutdown()
