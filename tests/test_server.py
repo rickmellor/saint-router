@@ -19,10 +19,11 @@ class _ModelsServer(ThreadingHTTPServer):
     the probes so a test can see exactly which endpoints /status reached for. Loopback only,
     daemon threads, closed in the test's finally block."""
 
-    def __init__(self):
+    def __init__(self, status_code: int = 200):
         super().__init__(("127.0.0.1", 0), self._Handler)
         self.port = self.server_address[1]
         self.url = f"http://localhost:{self.port}/v1"
+        self.status_code = status_code      # what do_GET answers; 401 == --api-key, no auth sent
         self.probed: list[str] = []
         self._thread = threading.Thread(target=self.serve_forever, daemon=True)
         self._thread.start()
@@ -30,6 +31,11 @@ class _ModelsServer(ThreadingHTTPServer):
     class _Handler(BaseHTTPRequestHandler):
         def do_GET(self):                      # noqa: N802 (http.server's name)
             self.server.probed.append(self.path)
+            if self.server.status_code != 200:   # a seat launched with --api-key
+                self.send_response(self.server.status_code)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return
             body = b'{"data":[{"id":"lite2","object":"model","max_model_len":131072}]}'
             self.send_response(200)
             self.send_header("Content-Type", "application/json")
@@ -41,13 +47,18 @@ class _ModelsServer(ThreadingHTTPServer):
             pass
 
     def probe(self, endpoint):
-        """Real probe: fetch endpoint/models and report whether it answered 200 (so a patched
-        _seat_up still behaves like the real one, including for a closed port)."""
+        """Real probe: fetch endpoint/models and report whether the SERVER answered (any HTTP
+        status, 401 included — like saint.server._seat_up, so a patched _seat_up behaves the
+        same, including for a closed port)."""
+        import urllib.error
         import urllib.request
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
         try:
-            with urllib.request.urlopen(f"{(endpoint or '').replace('0.0.0.0', '127.0.0.1').rstrip('/')}/models",
-                                        timeout=2) as r:
-                return getattr(r, "status", 200) == 200
+            with opener.open(f"{(endpoint or '').replace('0.0.0.0', '127.0.0.1').rstrip('/')}/models",
+                             timeout=2):
+                return True
+        except urllib.error.HTTPError:
+            return True
         except Exception:
             return False
 
@@ -653,12 +664,13 @@ def test_status_response_shape_is_unchanged(tmp_path):
     assert cloud["kind"] == "cloud" and cloud["rank"] >= 100
 
 
-def _static_cfg():
+def _static_cfg(status_code: int = 200):
     """_cfg() plus two static LOCAL seats with no johnny binding: local-lite2 answers /v1/models
-    on a real loopback HTTP server, local-dead2 points at a port nothing listens on."""
+    on a real loopback HTTP server (status_code: 401 == a seat launched with --api-key),
+    local-dead2 points at a port nothing listens on."""
     from dataclasses import replace
     cfg = _cfg()
-    srv = _ModelsServer()
+    srv = _ModelsServer(status_code=status_code)
     port_up = srv.port
     with socket.socket() as s:                  # a port nothing listens on
         s.bind(("127.0.0.1", 0))
@@ -748,5 +760,75 @@ def test_status_cloud_backend_stays_ready_and_is_never_probed(tmp_path):
         assert cfg.backends["cloud-remote"].base_url not in probed, probed
         assert len(probed) == 2 and srv.url in probed and cfg.backends["local-dead2"].base_url in probed
         assert states["saint-local-lite2"] == "ready" and states["saint-local-dead2"] == "down"
+    finally:
+        srv.shutdown()
+
+
+def test_status_static_seat_answering_401_is_ready(tmp_path):
+    """A seat launched with --api-key answers 401 to an unauthenticated /v1/models while serving
+    fine: an HTTP answer at all means the server is UP, so it stays "ready". Only a seat that does
+    not answer at all (closed port) is "down"."""
+    cfg, srv = _static_cfg(status_code=401)
+    try:
+        app = build_app(cfg, db_path=tmp_path / "log.sqlite")
+        states = _status_states(TestClient(app))
+        assert states["saint-local-lite2"] == "ready", "401 from a live seat read as down"
+        assert states["saint-local-dead2"] == "down"
+    finally:
+        srv.shutdown()
+
+
+def test_status_probes_static_seats_once_per_ttl(tmp_path):
+    """The probe answers are cached for _STATIC_UP_TTL_S like the johnny inventory: two /status
+    calls inside the TTL probe each endpoint ONCE, and invalidating the cache re-probes."""
+    from saint.server import _STATIC_UP_TTL_S
+    cfg, srv = _static_cfg()
+    calls: list[str] = []
+
+    def _counted(endpoint):
+        calls.append(endpoint)
+        return srv.probe(endpoint)
+
+    try:
+        app = build_app(cfg, db_path=tmp_path / "log.sqlite")
+        with patch("saint.server._seat_up", side_effect=_counted):
+            states = _status_states(TestClient(app))
+            assert states["saint-local-lite2"] == "ready" and states["saint-local-dead2"] == "down"
+            states = _status_states(TestClient(app))
+            assert states["saint-local-lite2"] == "ready" and states["saint-local-dead2"] == "down"
+            assert len(calls) == 2, f"probed {len(calls)} times inside the {_STATIC_UP_TTL_S} s TTL"
+            app.state.static_ups = None                 # invalidate -> next /status re-probes
+            _status_states(TestClient(app))
+            assert len(calls) == 4, "cache invalidation did not trigger a re-probe"
+    finally:
+        srv.shutdown()
+
+
+def test_status_locality_is_decided_by_the_host_address(tmp_path):
+    """Only a literal loopback/private address (or "localhost") is a local seat to probe: ::1 and
+    10.0.0.5 are, and a HOSTNAME that merely looks like one is not — "192.168.evil.com" resolves
+    wherever its DNS says, so probing it would put a round trip (and a 2 s timeout) on /status."""
+    from dataclasses import replace
+    cfg, srv = _static_cfg()
+    cfg.backends["lan-seat"] = replace(cfg.backends["local-dead2"], name="lan-seat",
+                                       base_url="http://10.0.0.5:9/v1")
+    cfg.backends["v6-seat"] = replace(cfg.backends["local-dead2"], name="v6-seat",
+                                      base_url="http://[::1]:9/v1")
+    cfg.backends["evil"] = replace(cfg.backends["local-dead2"], name="evil",
+                                   base_url="http://192.168.evil.com/v1")
+    seen: list[str] = []
+
+    def _probe(endpoint):
+        seen.append(endpoint or "")
+        return False
+
+    try:
+        app = build_app(cfg, db_path=tmp_path / "log.sqlite")
+        with patch("saint.server._seat_up", side_effect=_probe):
+            states = _status_states(TestClient(app))
+        assert {"http://10.0.0.5:9/v1", "http://[::1]:9/v1", cfg.backends["local-dead2"].base_url} <= set(seen), seen
+        assert cfg.backends["evil"].base_url not in seen, "a hostname was probed as if local"
+        assert states["saint-lan-seat"] == "down" and states["saint-v6-seat"] == "down"
+        assert states["saint-evil"] == "ready"          # not probed -> the unconditional cloud-style "ready"
     finally:
         srv.shutdown()

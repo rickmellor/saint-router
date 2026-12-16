@@ -34,6 +34,12 @@ from saint import usage as _usage
 # so it is cached on app.state rather than re-run per request; concurrent callers share one run.
 _JOHNNY_INV_TTL_S = 5.0
 
+# How long a /status static-seat probe stays fresh. Each probe is a real HTTP round trip (2 s
+# timeout), and /status is polled while traffic routes, so the answers are cached on app.state
+# rather than re-fetched per request. Concurrent callers may each probe once when it goes stale —
+# a probe is idempotent and cheap next to a lock's stall.
+_STATIC_UP_TTL_S = 10.0
+
 
 def _johnny_inventory() -> tuple[dict, str | None, set]:
     """Best-effort johnny inventory: model -> {context, state, gpus}, the active profile, and the
@@ -425,17 +431,25 @@ def _seat_maxlen(endpoint: str | None) -> int | None:
 
 
 def _seat_up(endpoint: str | None) -> bool:
-    """Whether a seat actually answers: GET <endpoint>/models (same URL rewriting as
-    `_seat_maxlen`) returning HTTP 200. False on any error, or with no endpoint at all.
-    A static backend with no johnny binding has nothing else to say whether its server is
-    running — without this /status calls a stopped seat "ready" (2026-12-16)."""
+    """Whether a seat's SERVER is running: GET <endpoint>/models (same URL rewriting as
+    `_seat_maxlen`) and any HTTP response at all counts as up — including 401/403/404, since a
+    seat launched with `--api-key` answers 401 to an unauthenticated /v1/models while serving
+    fine. False only when it did not answer (connection refused, timeout, DNS failure) or with
+    no endpoint at all. A static backend with no johnny binding has nothing else to say whether
+    its server is running — without this /status calls a stopped seat "ready" (2026-12-16).
+    Proxy env vars are ignored on purpose: a seat is by definition reachable directly, and
+    http_proxy/HTTPS_PROXY in the router's environment would turn a live seat into "down"."""
     if not endpoint:
         return False
+    import urllib.error as _uerr
     import urllib.request as _url
     probe = endpoint.replace("0.0.0.0", "127.0.0.1").rstrip("/")
+    opener = _url.build_opener(_url.ProxyHandler({}))     # no proxy, ever
     try:
-        with _url.urlopen(f"{probe}/models", timeout=2) as r:
-            return getattr(r, "status", 200) == 200
+        with opener.open(f"{probe}/models", timeout=2) as r:
+            return True                                   # answered -> the server is up
+    except _uerr.HTTPError:
+        return True                                       # 4xx/5xx: up, just not for us
     except Exception:
         return False
 
@@ -528,6 +542,7 @@ def build_app(cfg: Config, *, db_path: Path) -> FastAPI:
     app.state.johnny_inv = None            # cached (time.monotonic(), (inv, profile, all_gpus)) for /status
     app.state.johnny_inv_lock = asyncio.Lock()   # makes concurrent /status callers share ONE subprocess run
     app.state.johnny_inv_task = None       # the in-flight background refresh (held so it is not collected)
+    app.state.static_ups = None            # cached (time.monotonic(), {base_url: bool}) for /status probes
     if cfg.has_bedrock:
         from saint.bedrock_auth import apply_bedrock_auth_patch
         apply_bedrock_auth_patch()
@@ -780,14 +795,35 @@ def build_app(cfg: Config, *, db_path: Path) -> FastAPI:
         def _static_local(b) -> bool:
             if b.johnny_bound or b.is_pool or b.provider == "anthropic":
                 return False
-            host = (urlsplit(b.base_url or "").hostname or "").lower()
-            # 0.0.0.0 binds every interface: the seat is local, and _seat_up rewrites it to 127.0.0.1.
-            return host in ("localhost", "127.0.0.1", "0.0.0.0") or host.startswith("192.168.")
+            host = (urlsplit(b.base_url or "").hostname or "").lower().strip("[]")
+            if host == "localhost":
+                return True
+            # A literal address decides it, and only a literal one: an address that is loopback or
+            # on a private network is this box's LAN (probing it costs no round trip to a provider);
+            # 0.0.0.0 binds every interface, so it is local and _seat_up rewrites it to 127.0.0.1.
+            # A non-IP hostname is NEVER local — not "192.168.evil.com", which a prefix test on the
+            # host string would have waved through (2026-12-16 review).
+            import ipaddress
+            try:
+                addr = ipaddress.ip_address(host)
+            except ValueError:
+                return False
+            return addr.is_loopback or addr.is_private or addr.is_unspecified
 
         static_eps = sorted({b.base_url for b in cfg.backends.values()
                              if _static_local(b) and b.base_url})
-        ups = dict(zip(static_eps, await asyncio.gather(
-            *(asyncio.to_thread(_seat_up, ep) for ep in static_eps)))) if static_eps else {}
+        # Cached for _STATIC_UP_TTL_S so a polled /status doesn't re-probe every seat every time.
+        # No lock: when it goes stale, concurrent callers each probe once — idempotent, and cheaper
+        # than making the request wait on another caller's 2 s timeout.
+        stale = (app.state.static_ups is None
+                 or (time.monotonic() - app.state.static_ups[0]) >= _STATIC_UP_TTL_S)
+        if static_eps and stale:
+            app.state.static_ups = (time.monotonic(), dict(zip(
+                static_eps, await asyncio.gather(
+                    *(asyncio.to_thread(_seat_up, ep) for ep in static_eps)))))
+        if app.state.static_ups is None:
+            app.state.static_ups = (time.monotonic(), {})     # nothing to probe this pass
+        ups = app.state.static_ups[1]
 
         choices: list[dict[str, Any]] = [
             {"id": "saint-auto", "kind": "router", "label": "auto", "aliases": [],
