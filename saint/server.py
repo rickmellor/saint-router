@@ -849,7 +849,7 @@ def build_app(cfg: Config, *, db_path: Path) -> FastAPI:
                 ep = res.endpoint if res else b.base_url
                 ctx = maxlens.get(ep)                     # actual served window (max_model_len)
                 if ctx is None:                           # fallback: johnny native, then static
-                    ctx = inv.get(model, {}).get("context") if model else b.context
+                    ctx = (inv.get(model, {}).get("context") if model else None) or b.context
                 n_gpus = len(inv.get(model, {}).get("gpus") or [])
                 tok_s = b.tok_s or measured.get(name)     # johnny-bench figure from config, else log-measured
                 n_gpus = b.gpus or n_gpus

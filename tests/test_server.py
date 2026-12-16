@@ -832,3 +832,26 @@ def test_status_locality_is_decided_by_the_host_address(tmp_path):
         assert states["saint-evil"] == "ready"          # not probed -> the unconditional cloud-style "ready"
     finally:
         srv.shutdown()
+
+
+def test_status_johnny_seat_falls_back_to_config_context(tmp_path):
+    """A johnny-bound seat whose served window is unknown (the probe finds no max_model_len) and whose
+    model johnny has no context for reports the backend config's `context`, not null: saint-agent
+    sizes a job's window from this number (2026-12-16: the llama.cpp uncensored seat showed null)."""
+    from dataclasses import replace
+    from saint.johnny import Resolution
+    cfg = _cfg()
+    cfg.backends["local-coder"] = replace(cfg.backends["local-coder"], johnny_role="coder", context=131072)
+
+    class FakeResolver:
+        def resolve(self, target):
+            return Resolution(seat="s1", endpoint="http://0.0.0.0:8122/v1", model="not-in-inventory",
+                              state="ready", eta_s=None, queue_depth=None)
+
+    app = build_app(cfg, db_path=tmp_path / "log.sqlite")
+    app.state.resolver = FakeResolver()
+    calls: list[float] = []
+    with patch("saint.server._johnny_inventory", _inv_stub(calls=calls)), \
+         patch("saint.server._seat_maxlen", return_value=None):
+        entries = {e["id"]: e for e in TestClient(app).get("/status").json()["choices"]}
+    assert entries["saint-local-coder"]["context"] == 131072
